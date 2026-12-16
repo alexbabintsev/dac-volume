@@ -22,6 +22,20 @@ Requires an Apple silicon Mac with macOS 14 or later.
 > **Careful:** the original output of the DAC stays in the list. It bypasses the
 > volume control and plays at full level.
 
+## Install
+
+```
+brew install --cask alexbabintsev/tap/dac-volume
+```
+
+Then choose the output whose name ends in "– Volume". Turn your amplifier down
+first. Installing asks for your password and restarts Core Audio, so sound stops
+for a moment.
+
+The package is not signed with an Apple Developer ID.
+
+To remove it: `brew uninstall --cask dac-volume`
+
 ## Which DACs
 
 USB devices with exactly one stereo output stream and no volume control that
