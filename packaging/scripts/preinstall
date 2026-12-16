@@ -1,4 +1,12 @@
 #!/bin/sh
 # Stop the previous version, if any.
-/bin/launchctl bootout system/com.alexbabintsev.su1volume.helper 2>/dev/null
+/bin/launchctl bootout system/com.alexbabintsev.dacvolume.helper 2>/dev/null
+
+# Version 0.1 had other names. Both together would fight over the DAC.
+if /usr/sbin/pkgutil --pkg-info com.alexbabintsev.su1volume >/dev/null 2>&1; then
+    /bin/launchctl bootout system/com.alexbabintsev.su1volume.helper 2>/dev/null
+    /bin/rm -f /Library/LaunchDaemons/com.alexbabintsev.su1volume.helper.plist
+    /bin/rm -rf /Library/Audio/Plug-Ins/HAL/SU1Volume.driver
+    /usr/sbin/pkgutil --forget com.alexbabintsev.su1volume >/dev/null
+fi
 exit 0

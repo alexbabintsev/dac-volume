@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
-	<key>CFBundleExecutable</key><string>SU1Volume</string>
-	<key>CFBundleIdentifier</key><string>com.alexbabintsev.su1volume</string>
+	<key>CFBundleExecutable</key><string>DACVolume</string>
+	<key>CFBundleIdentifier</key><string>com.alexbabintsev.dacvolume</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-	<key>CFBundleName</key><string>SU1Volume</string>
+	<key>CFBundleName</key><string>DACVolume</string>
 	<key>CFBundlePackageType</key><string>BNDL</string>
 	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
 	<key>CFBundleVersion</key><string>@VERSION@</string>
@@ -14,14 +14,14 @@
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>CFPlugInFactories</key>
 	<dict>
-		<key>6B0B5C0E-3B7A-4E0C-9B57-2C1D53A1F0D1</key><string>SU1VolumeFactory</string>
+		<key>B3C0F1D4-52E7-4B0A-8E7C-6D1F0A9B4E25</key><string>DACVolumeFactory</string>
 	</dict>
 	<key>CFPlugInTypes</key>
 	<dict>
 		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
-		<array><string>6B0B5C0E-3B7A-4E0C-9B57-2C1D53A1F0D1</string></array>
+		<array><string>B3C0F1D4-52E7-4B0A-8E7C-6D1F0A9B4E25</string></array>
 	</dict>
 	<key>AudioServerPlugIn_MachServices</key>
-	<array><string>com.alexbabintsev.su1volume.helper</string></array>
+	<array><string>com.alexbabintsev.dacvolume.helper</string></array>
 </dict>
 </plist>

@@ -12,8 +12,8 @@ static OSStatus PropertiesChanged(AudioServerPlugInHostRef h, AudioObjectID id, 
                                   const AudioObjectPropertyAddress *a) {
     CHECK(h == &fake_host && n > 0 && a);
     if (id == 1) host_list_changes++;
-    if (id == 4) host_volume_changes++;
-    if (id == 5) host_mute_changes++;
+    if (id > 1 && (id - 2) % 4 == 2) host_volume_changes++;
+    if (id > 1 && (id - 2) % 4 == 3) host_mute_changes++;
     // A real host may come straight back for the new values. Must not deadlock.
     UInt32 size;
     for (UInt32 i = 0; i < n; i++)
@@ -42,7 +42,7 @@ static OSStatus DeleteFromStorage(AudioServerPlugInHostRef h, CFStringRef key) {
 
 static OSStatus RequestDeviceConfigurationChange(AudioServerPlugInHostRef h, AudioObjectID id, UInt64 action,
                                                  void *info) {
-    CHECK(h == &fake_host && id == 2);
+    CHECK(h == &fake_host && id > 1 && (id - 2) % 4 == 0);
     host_config_requests++;
     if (host_defer_config) return noErr;
     return (*host_driver)->PerformDeviceConfigurationChange(host_driver, id, action, info);
@@ -52,7 +52,7 @@ AudioServerPlugInHostInterface fake_host = {PropertiesChanged, CopyFromStorage, 
                                             RequestDeviceConfigurationChange};
 
 AudioServerPlugInDriverRef host_load(void) {
-    host_driver = SU1VolumeFactory(NULL, kAudioServerPlugInTypeUUID);
+    host_driver = DACVolumeFactory(NULL, kAudioServerPlugInTypeUUID);
     CHECK(host_driver);
     CHECK((*host_driver)->Initialize(host_driver, &fake_host) == noErr);
     return host_driver;
@@ -80,9 +80,27 @@ GETTER(UInt32, host_u32, (AudioObjectID id, AudioObjectPropertySelector sel, Aud
 GETTER(double, host_f64, (AudioObjectID id, AudioObjectPropertySelector sel), kAudioObjectPropertyScopeGlobal)
 GETTER(float, host_f32, (AudioObjectID id, AudioObjectPropertySelector sel), kAudioObjectPropertyScopeGlobal)
 
-UInt32 host_device_count(void) {
-    AudioObjectID ids[4];
+static UInt32 device_list(AudioObjectID ids[8]) {
     UInt32 size = 0;
-    CHECK(host_get(1, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, sizeof ids, &size, ids) == noErr);
+    CHECK(host_get(1, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 32, &size, ids) == noErr);
     return size / sizeof *ids;
+}
+
+UInt32 host_device_count(void) {
+    AudioObjectID ids[8];
+    return device_list(ids);
+}
+
+AudioObjectID host_find(const char *name) {
+    AudioObjectID ids[8], found = 0;
+    for (UInt32 i = 0, n = device_list(ids); i < n; i++) {
+        CFStringRef text = NULL, want = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+        UInt32 size;
+        if (host_get(ids[i], kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, 8, &size, &text) == noErr) {
+            if (CFEqual(text, want)) found = ids[i];
+            CFRelease(text);
+        }
+        CFRelease(want);
+    }
+    return found;
 }

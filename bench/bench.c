@@ -6,8 +6,8 @@
 #include <string.h>
 
 #include "kernels.h"
-#include "su1_dsp.h"
-#include "su1_shm.h"
+#include "dv_dsp.h"
+#include "dv_shm.h"
 
 typedef void (*scale_fn)(float *restrict, const float *restrict, uint32_t, float);
 typedef void (*ramp_fn)(float *restrict, const float *restrict, uint32_t, float, float);
@@ -39,8 +39,8 @@ int main(void) {
     for (int i = 0; i < 8192; i++) src[i] = sinf((float)i * 0.01f);
 
     const char *names[] = {"C", "NEON", "asm"};
-    scale_fn scales[] = {su1_dsp_scale, scale_neon, scale_asm};
-    ramp_fn ramps[] = {su1_dsp_ramp, ramp_neon, ramp_asm};
+    scale_fn scales[] = {dv_dsp_scale, scale_neon, scale_asm};
+    ramp_fn ramps[] = {dv_dsp_ramp, ramp_neon, ramp_asm};
     const uint32_t sizes[] = {14, 64, 256, 1024};
 
     printf("%-8s %-6s", "kernel", "impl");
@@ -57,14 +57,14 @@ int main(void) {
         printf("\n");
     }
 
-    su1_shm *shm = aligned_alloc(SU1_PAGE, sizeof *shm);
-    su1_shm_init(shm);
-    su1_fader f;
-    su1_gain_set(shm, 0.3f);
-    su1_fader_init(&f, 0.3f, 441);
+    dv_shm *shm = aligned_alloc(DV_PAGE, sizeof *shm);
+    dv_shm_init(shm);
+    dv_fader f;
+    dv_gain_set(shm, 0.3f);
+    dv_fader_init(&f, 0.3f, 441);
     uint64_t at = 0;
     double ns;
-    BEST(ns, (su1_ring_write(shm, 1, at, src, 64), su1_ring_read(shm, 1, at, &f, dst, 64), at += 64));
+    BEST(ns, (dv_ring_write(shm, 1, at, src, 64), dv_ring_read(shm, 1, at, &f, dst, 64), at += 64));
     printf("\nwhole path, 64 frames (write + read with gain): %.1f ns = %.5f%% of one core at 44.1 kHz\n", ns,
            ns / (64 / 44100.0 * 1e9) * 100);
     return 0;

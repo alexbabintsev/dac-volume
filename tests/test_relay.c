@@ -2,8 +2,8 @@
 #include "relay.h"
 #include "test.h"
 
-static su1_shm *shm;
-static su1_relay r;
+static dv_shm *shm;
+static dv_relay r;
 static float in[512], out[512];
 
 static void render(double sample, uint64_t host, double scalar, double when, uint32_t frames) {
@@ -11,21 +11,21 @@ static void render(double sample, uint64_t host, double scalar, double when, uin
                           .mFlags = kAudioTimeStampSampleHostTimeValid | (scalar ? kAudioTimeStampRateScalarValid : 0)};
     AudioTimeStamp at = {.mSampleTime = when};
     for (int i = 0; i < 512; i++) out[i] = 99;
-    su1_relay_render(&r, &now, &at, out, frames);
+    dv_relay_render(&r, &now, &at, out, frames);
 }
 
-static su1_clock clk(void) {
-    su1_clock c;
-    CHECK(su1_clock_read(shm, &c));
+static dv_clock clk(void) {
+    dv_clock c;
+    CHECK(dv_clock_read(shm, &c));
     return c;
 }
 
 int main(void) {
     for (int i = 0; i < 512; i++) in[i] = (float)(i + 1);
-    shm = aligned_alloc(SU1_PAGE, sizeof *shm);
-    su1_shm_init(shm);
-    su1_gain_set(shm, 1);
-    su1_relay_init(&r);
+    shm = aligned_alloc(DV_PAGE, sizeof *shm);
+    dv_shm_init(shm);
+    dv_gain_set(shm, 1);
+    dv_relay_init(&r);
 
     puts("  silent while detached");
     render(0, 0, 1, 0, 64);
@@ -34,20 +34,20 @@ int main(void) {
 
     puts("  publishes a clock that starts at zero");
     shm->c_epoch = 41; // left by an earlier helper
-    su1_relay_begin(&r, shm, 48000);
+    dv_relay_begin(&r, shm, 48000);
     const double tpf = r.nominal_tpf;
     render(1e9 + 0.25, 1000000, 1.00002, 1e9 + 77, 64);
-    su1_clock c = clk();
+    dv_clock c = clk();
     CHECK(c.epoch == 42 && c.host == 1000000 && c.frame == 0.25 && c.tpf == tpf * 1.00002);
     CHECK(out[0] == 0 && atomic_load(&shm->s_missed_frames) == 0); // not streaming yet is not a miss
 
     puts("  plays frame N at frame N");
-    su1_ring_write(shm, 42, 141, in, 64);
+    dv_ring_write(shm, 42, 141, in, 64);
     render(1e9 + 64.25, 1000000 + (uint64_t)(64 * tpf), 0, 1e9 + 141, 64);
     CHECK(!memcmp(in, out, 512) && clk().tpf == tpf && clk().epoch == 42);
 
     puts("  counts what came too late");
-    su1_ring_write(shm, 42, 205, in, 16);
+    dv_ring_write(shm, 42, 205, in, 16);
     render(1e9 + 128.25, 1000000 + (uint64_t)(128 * tpf), 1, 1e9 + 205, 64);
     CHECK(atomic_load(&shm->s_missed_frames) == 48 && atomic_load(&shm->s_cycles) == 3);
 
@@ -68,7 +68,7 @@ int main(void) {
     render(0, 0, 1, 0, 64);
     for (int i = 0; i < 128; i++) CHECK(out[i] == 0);
     os_unfair_lock_unlock(&r.lock);
-    su1_relay_end(&r);
+    dv_relay_end(&r);
     uint64_t cycles = atomic_load(&shm->s_cycles);
     render(0, 0, 1, 0, 64);
     CHECK(atomic_load(&shm->s_cycles) == cycles);

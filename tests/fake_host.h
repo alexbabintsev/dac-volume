@@ -3,7 +3,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <stdatomic.h>
 
-void *SU1VolumeFactory(CFAllocatorRef allocator, CFUUIDRef type);
+void *DACVolumeFactory(CFAllocatorRef allocator, CFUUIDRef type);
 
 extern AudioServerPlugInHostInterface fake_host;
 extern _Atomic int host_list_changes, host_volume_changes, host_mute_changes, host_config_requests, host_writes;
@@ -22,3 +22,4 @@ UInt32 host_u32(AudioObjectID id, AudioObjectPropertySelector sel, AudioObjectPr
 double host_f64(AudioObjectID id, AudioObjectPropertySelector sel);
 float host_f32(AudioObjectID id, AudioObjectPropertySelector sel);
 UInt32 host_device_count(void);
+AudioObjectID host_find(const char *name); // 0 = no such device

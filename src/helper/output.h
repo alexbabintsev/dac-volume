@@ -1,23 +1,25 @@
-// The physical DAC. All functions must be called on the queue given to init.
+// The physical DACs. All functions must be called on the queue given to init.
 #pragma once
 
 #include <dispatch/dispatch.h>
 
-#include "su1_proto.h"
-#include "su1_shm.h"
+#include "dv_proto.h"
+#include "dv_shm.h"
 
-void su1_output_init(dispatch_queue_t queue, void (*on_change)(const su1_info *info), void (*on_audio_reset)(void));
-void su1_output_info(su1_info *out);
-void su1_output_attach(su1_shm *shm, bool run); // NULL detaches; the old memory may be unmapped afterwards
-void su1_output_run(bool run);
-void su1_output_set_rate(double rate);
-void su1_output_shutdown(void);
-
-#ifndef SU1_BASE_FRAMES
-#define SU1_BASE_FRAMES 32 // DAC buffer at 44.1/48 kHz; `make test-hw` shows 16 works too
+#ifndef DV_BASE_FRAMES
+#define DV_BASE_FRAMES 32 // DAC buffer at 44.1/48 kHz; `make test-hw` shows 16 works too
 #endif
 
+void dv_output_init(dispatch_queue_t queue, void (*on_change)(const dv_list *list), void (*on_audio_reset)(void));
+// False until Core Audio has been read once. An empty list means "nothing is
+// connected", which hides the outputs, so it must never stand for "not known yet".
+bool dv_output_list(dv_list *out);
+void dv_output_run(const char *key, dv_shm *shm); // plays from shm; NULL stops and lets go of the old memory
+void dv_output_stop_all(void);
+void dv_output_set_rate(const char *key, double rate);
+void dv_output_shutdown(void);
+
 // Frames per DAC buffer: the same duration at any rate.
-uint32_t su1_buffer_frames(double rate);
-// Extra head start for the plug-in on top of one DAC buffer.
-uint32_t su1_margin_frames(double rate);
+uint32_t dv_buffer_frames(double rate);
+// Extra head start for the plug-in on top of two DAC buffers.
+uint32_t dv_margin_frames(double rate);

@@ -1,35 +1,58 @@
 #include "link.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define RETRY_NS (NSEC_PER_SEC / 2)
 
-struct su1_link {
+struct dv_link {
     dispatch_queue_t queue; // serialises everything below
     xpc_connection_t conn;
     xpc_object_t shm;
-    su1_link_info_fn on_info;
-    bool run;
+    dv_link_list_fn on_list;
+    struct {
+        bool run;
+        char key[DV_TEXT];
+    } slots[DV_MAX_DEVICES]; // repeated to a restarted helper
 };
 
 static xpc_connection_t connect_service(dispatch_queue_t queue) {
-    return xpc_connection_create_mach_service(SU1_SERVICE, queue, 0);
+    return xpc_connection_create_mach_service(DV_SERVICE, queue, 0);
 }
 
-xpc_connection_t (*su1_link_connect)(dispatch_queue_t queue) = connect_service;
+xpc_connection_t (*dv_link_connect)(dispatch_queue_t queue) = connect_service;
 
-static void link_connect(su1_link *link);
+static void link_connect(dv_link *link);
 
-static void send_hello(su1_link *link) {
+static xpc_object_t message(dv_op op) {
     xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(msg, "op", SU1_OP_HELLO);
-    xpc_dictionary_set_value(msg, "shm", link->shm);
-    xpc_dictionary_set_bool(msg, "run", link->run);
-    xpc_connection_send_message(link->conn, msg);
+    xpc_dictionary_set_uint64(msg, "op", op);
+    return msg;
+}
+
+static void send_and_release(dv_link *link, xpc_object_t msg) {
+    // Without a connection the message is dropped; the next hello makes up for it.
+    if (link->conn) xpc_connection_send_message(link->conn, msg);
     xpc_release(msg);
 }
 
-static void on_event(su1_link *link, xpc_object_t event) {
+static void send_run(dv_link *link, uint32_t slot) {
+    xpc_object_t msg = message(DV_OP_RUN);
+    xpc_dictionary_set_string(msg, "key", link->slots[slot].key);
+    xpc_dictionary_set_uint64(msg, "slot", slot);
+    xpc_dictionary_set_bool(msg, "run", link->slots[slot].run);
+    send_and_release(link, msg);
+}
+
+static void send_hello(dv_link *link) {
+    xpc_object_t msg = message(DV_OP_HELLO);
+    xpc_dictionary_set_value(msg, "shm", link->shm);
+    send_and_release(link, msg);
+    for (uint32_t i = 0; i < DV_MAX_DEVICES; i++)
+        if (link->slots[i].run) send_run(link, i);
+}
+
+static void on_event(dv_link *link, xpc_object_t event) {
     dispatch_assert_queue(link->queue);
     if (event == XPC_ERROR_CONNECTION_INTERRUPTED) {
         send_hello(link); // the helper died; launchd starts a new one for this message
@@ -39,14 +62,14 @@ static void on_event(su1_link *link, xpc_object_t event) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RETRY_NS), link->queue, ^{
           link_connect(link);
         });
-    } else if (xpc_get_type(event) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_uint64(event, "op") == SU1_OP_INFO) {
-        su1_info info;
-        if (su1_info_decode(event, &info)) link->on_info(&info);
+    } else if (xpc_get_type(event) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_uint64(event, "op") == DV_OP_LIST) {
+        dv_list list;
+        if (dv_list_decode(event, &list)) link->on_list(&list);
     }
 }
 
-static void link_connect(su1_link *link) {
-    link->conn = su1_link_connect(link->queue);
+static void link_connect(dv_link *link) {
+    link->conn = dv_link_connect(link->queue);
     xpc_connection_set_event_handler(link->conn, ^(xpc_object_t event) {
       on_event(link, event);
     });
@@ -54,38 +77,34 @@ static void link_connect(su1_link *link) {
     send_hello(link);
 }
 
-su1_link *su1_link_open(su1_shm *shm, su1_link_info_fn on_info) {
-    su1_link *link = calloc(1, sizeof *link);
+dv_link *dv_link_open(dv_shm *slots, dv_link_list_fn on_list) {
+    dv_link *link = calloc(1, sizeof *link);
     dispatch_queue_attr_t attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    link->queue = dispatch_queue_create(SU1_BUNDLE_ID ".link", attr);
-    link->shm = xpc_shmem_create(shm, sizeof *shm);
-    link->on_info = on_info;
+    link->queue = dispatch_queue_create(DV_BUNDLE_ID ".link", attr);
+    link->shm = xpc_shmem_create(slots, DV_MAX_DEVICES * sizeof *slots);
+    link->on_list = on_list;
     dispatch_async(link->queue, ^{
       link_connect(link);
     });
     return link;
 }
 
-static void send_async(su1_link *link, xpc_object_t msg) {
+void dv_link_run(dv_link *link, uint32_t slot, const char *key, bool run) {
+    char *copy = strdup(key);
     dispatch_async(link->queue, ^{
-      if (xpc_dictionary_get_uint64(msg, "op") == SU1_OP_RUN) link->run = xpc_dictionary_get_bool(msg, "run");
-      // Without a connection the message is dropped; hello carries `run` later.
-      if (link->conn) xpc_connection_send_message(link->conn, msg);
-      xpc_release(msg);
+      link->slots[slot].run = run;
+      strlcpy(link->slots[slot].key, copy, DV_TEXT);
+      free(copy);
+      send_run(link, slot);
     });
 }
 
-void su1_link_run(su1_link *link, bool run) {
-    xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(msg, "op", SU1_OP_RUN);
-    xpc_dictionary_set_bool(msg, "run", run);
-    send_async(link, msg);
-}
-
-void su1_link_set_rate(su1_link *link, double rate) {
-    xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
-    xpc_dictionary_set_uint64(msg, "op", SU1_OP_RATE);
+void dv_link_set_rate(dv_link *link, const char *key, double rate) {
+    xpc_object_t msg = message(DV_OP_RATE);
+    xpc_dictionary_set_string(msg, "key", key);
     xpc_dictionary_set_double(msg, "rate", rate);
-    send_async(link, msg);
+    dispatch_async(link->queue, ^{
+      send_and_release(link, msg);
+    });
 }

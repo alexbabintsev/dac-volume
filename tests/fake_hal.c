@@ -4,25 +4,41 @@
 
 #include "test.h"
 
-#define OTHER_USB 50  // a USB microphone
-#define OTHER_VIRT 51 // our own virtual device, must never be picked
+#define OTHER_USB 50  // a USB microphone with a headphone output and its own volume
+#define OTHER_VIRT 51 // one of our own virtual devices, must never be picked
 #define STREAM 900
 
-fake_dac dac;
+fake_dac dacs[DACS];
+_Atomic bool hal_fail_list;
+_Atomic int hal_listeners;
 static AudioObjectID next_id = 100;
 
+#define LISTENERS 64
 static struct {
     AudioObjectID id;
     AudioObjectPropertySelector sel;
     dispatch_queue_t queue;
     AudioObjectPropertyListenerBlock block;
-} listeners[32];
+} listeners[LISTENERS];
 
-void dac_reset(void) {
-    dac = (fake_dac){.id = next_id++, .rate = 44100, .buffer = 512, .min_buffer = 14, .safety = 13, .latency = 13,
-                     .streams = 1, .rate_count = 10,
-                     .rates = {768000, 705600, 384000, 352800, 192000, 176400, 96000, 88200, 48000, 44100},
-                     .format = {44100, kAudioFormatLinearPCM, 9, 8, 1, 8, 2, 32, 0}};
+void hal_reset(void) {
+    static const double rates[] = {768000, 705600, 384000, 352800, 192000, 176400, 96000, 88200, 48000, 44100};
+    hal_fail_list = false;
+    for (int i = 0; i < DACS; i++) {
+        dacs[i] = (fake_dac){
+            .id = next_id++, .name = "SMSL USB AUDIO ", .model = "SMSL USB AUDIO:152A:85DD",
+            .uid = "AppleUSBAudioEngine:SMSL:SMSL USB AUDIO:123320:1", .transport = kAudioDeviceTransportTypeUSB,
+            .rate = 44100, .buffer = 512, .min_buffer = 14, .max_buffer = 4096, .safety = 13, .latency = 13,
+            .streams = 1, .rate_count = 10, .volume_element = -1,
+            .format = {44100, kAudioFormatLinearPCM, 9, 8, 1, 8, 2, 32, 0}};
+        for (int k = 0; k < 10; k++) dacs[i].rates[k] = (AudioValueRange){rates[k], rates[k]};
+    }
+}
+
+static fake_dac *by_id(AudioObjectID id) {
+    for (int i = 0; i < DACS; i++)
+        if (dacs[i].id == id) return &dacs[i];
+    return NULL;
 }
 
 static OSStatus give(const void *data, UInt32 n, UInt32 *size, void *out) {
@@ -31,64 +47,98 @@ static OSStatus give(const void *data, UInt32 n, UInt32 *size, void *out) {
     *size = n;
     return noErr;
 }
+#define GIVE(type, value)                        \
+    do {                                         \
+        type v_ = (value);                       \
+        return give(&v_, sizeof v_, size, out);  \
+    } while (0)
+#define GIVE_TEXT(text) \
+    if (!(text)) return kAudioHardwareUnknownPropertyError; \
+    GIVE(CFStringRef, CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8))
 
 OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q,
                                     UInt32 *size, void *out) {
     (void)qs, (void)q;
     if (id == kAudioObjectSystemObject) {
         CHECK(a->mSelector == kAudioHardwarePropertyDevices);
-        if (dac.fail_list) return -1;
-        AudioObjectID ids[] = {OTHER_VIRT, OTHER_USB, dac.id};
-        return give(ids, dac.plugged ? 12 : 8, size, out);
+        if (hal_fail_list) return -1;
+        AudioObjectID ids[DACS + 2] = {OTHER_VIRT, OTHER_USB};
+        UInt32 n = 2;
+        for (int i = 0; i < DACS; i++)
+            if (dacs[i].plugged) ids[n++] = dacs[i].id;
+        return give(ids, n * 4, size, out);
     }
-    if (dac.fail_get && a->mSelector == dac.fail_get && id != OTHER_USB && id != OTHER_VIRT) return -1;
-    if (a->mSelector == kAudioDevicePropertyTransportType) {
-        UInt32 t = id == OTHER_VIRT ? kAudioDeviceTransportTypeVirtual : kAudioDeviceTransportTypeUSB;
-        return give(&t, 4, size, out);
+    if (id == OTHER_VIRT) {
+        CHECK(a->mSelector == kAudioDevicePropertyTransportType);
+        GIVE(UInt32, kAudioDeviceTransportTypeVirtual);
     }
-    if (a->mSelector == kAudioDevicePropertyModelUID) {
-        CFStringRef s = id == OTHER_USB ? CFSTR("fifine Microphone:3142:A010") : CFSTR("SMSL USB AUDIO:152A:85DD");
-        if (id == dac.id && dac.no_model) s = NULL;
-        if (s) CFRetain(s);
-        return give(&s, sizeof s, size, out);
+    if (id == OTHER_USB) {
+        if (a->mSelector == kAudioDevicePropertyTransportType) GIVE(UInt32, kAudioDeviceTransportTypeUSB);
+        CHECK(a->mSelector == kAudioDevicePropertyDeviceUID);
+        GIVE_TEXT("AppleUSBAudioEngine:fifine:1");
     }
-    if (id == STREAM) {
-        if (a->mSelector == kAudioStreamPropertyLatency) { UInt32 v = dac.stream_latency; return give(&v, 4, size, out); }
+    if (id >= STREAM && id < STREAM + 2 * DACS) {
+        fake_dac *d = &dacs[(id - STREAM) / 2];
+        if (d->fail_get == a->mSelector) return -1;
+        if (a->mSelector == kAudioStreamPropertyLatency) GIVE(UInt32, d->stream_latency);
         CHECK(a->mSelector == kAudioStreamPropertyVirtualFormat);
-        return give(&dac.format, sizeof dac.format, size, out);
+        return give(&d->format, sizeof d->format, size, out);
     }
-    if (!dac.plugged || id != dac.id) return kAudioHardwareBadObjectError;
+    fake_dac *d = by_id(id);
+    if (!d || !d->plugged) return kAudioHardwareBadObjectError;
+    if (d->fail_get == a->mSelector) return -1;
     switch (a->mSelector) {
+        case kAudioDevicePropertyTransportType: GIVE(UInt32, d->transport);
+        case kAudioObjectPropertyName: GIVE_TEXT(d->name);
+        case kAudioDevicePropertyModelUID: GIVE_TEXT(d->model);
+        case kAudioDevicePropertyDeviceUID: GIVE_TEXT(d->uid);
         case kAudioDevicePropertyStreams: {
-            AudioStreamID s[] = {STREAM, STREAM + 1};
-            return give(s, 4 * dac.streams, size, out);
+            AudioStreamID s[] = {STREAM + 2 * (AudioObjectID)(d - dacs), STREAM + 2 * (AudioObjectID)(d - dacs) + 1};
+            return give(s, 4 * d->streams, size, out);
         }
-        case kAudioDevicePropertyAvailableNominalSampleRates: {
-            AudioValueRange r[32];
-            for (UInt32 i = 0; i < dac.rate_count; i++) r[i] = (AudioValueRange){dac.rates[i], dac.rates[i]};
-            return give(r, dac.rate_count * (UInt32)sizeof *r, size, out);
-        }
-        case kAudioDevicePropertyNominalSampleRate: if (dac.short_reads) { *size = 4; return noErr; } else { double v = dac.rate; return give(&v, 8, size, out); }
-        case kAudioDevicePropertyBufferFrameSize: { UInt32 v = dac.buffer; return give(&v, 4, size, out); }
-        case kAudioDevicePropertyLatency: { UInt32 v = dac.latency; return give(&v, 4, size, out); }
-        case kAudioDevicePropertySafetyOffset: { UInt32 v = dac.safety; return give(&v, 4, size, out); }
+        case kAudioDevicePropertyAvailableNominalSampleRates:
+            return give(d->rates, d->rate_count * (UInt32)sizeof *d->rates, size, out);
+        case kAudioDevicePropertyNominalSampleRate:
+            if (d->short_reads) { *size = 4; return noErr; }
+            GIVE(Float64, d->rate);
+        case kAudioDevicePropertyBufferFrameSizeRange: GIVE(AudioValueRange, ((AudioValueRange){d->min_buffer, d->max_buffer}));
+        case kAudioDevicePropertyBufferFrameSize: GIVE(UInt32, d->buffer);
+        case kAudioDevicePropertyLatency: GIVE(UInt32, d->latency);
+        case kAudioDevicePropertySafetyOffset: GIVE(UInt32, d->safety);
     }
     CHECK(!"unexpected property");
+}
+
+Boolean AudioObjectHasProperty(AudioObjectID id, const AudioObjectPropertyAddress *a) {
+    CHECK(a->mSelector == kAudioDevicePropertyVolumeScalar && a->mScope == kAudioObjectPropertyScopeOutput);
+    if (id == OTHER_USB) return a->mElement == 1 || a->mElement == 2;
+    fake_dac *d = by_id(id);
+    CHECK(d);
+    return d->volume_element == (int)a->mElement;
+}
+
+OSStatus AudioObjectIsPropertySettable(AudioObjectID id, const AudioObjectPropertyAddress *a, Boolean *out) {
+    (void)a;
+    *out = id == OTHER_USB || !by_id(id)->volume_read_only;
+    return noErr;
 }
 
 OSStatus AudioObjectSetPropertyData(AudioObjectID id, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q,
                                     UInt32 size, const void *data) {
     (void)qs, (void)q;
-    CHECK(id == dac.id);
+    fake_dac *d = by_id(id);
+    CHECK(d);
     if (a->mSelector == kAudioDevicePropertyBufferFrameSize) {
+        UInt32 want = *(const UInt32 *)data;
         CHECK(size == 4);
-        dac.buffer = *(const UInt32 *)data < dac.min_buffer ? dac.min_buffer : *(const UInt32 *)data;
+        if (want < d->min_buffer || want > d->max_buffer) return kAudioHardwareIllegalOperationError;
+        d->buffer = want;
         return noErr;
     }
     CHECK(a->mSelector == kAudioDevicePropertyNominalSampleRate && size == 8);
-    if (dac.fail_set_rate) return -1;
-    dac.rate = *(const double *)data;
-    for (int i = 0; i < 32; i++)
+    if (d->fail_set_rate) return -1;
+    d->rate = *(const double *)data;
+    for (int i = 0; i < LISTENERS; i++)
         if (listeners[i].id == id && listeners[i].sel == a->mSelector) {
             AudioObjectPropertyListenerBlock b = listeners[i].block;
             dispatch_async(listeners[i].queue, ^{
@@ -100,11 +150,11 @@ OSStatus AudioObjectSetPropertyData(AudioObjectID id, const AudioObjectPropertyA
 
 OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID id, const AudioObjectPropertyAddress *a, dispatch_queue_t q,
                                              AudioObjectPropertyListenerBlock b) {
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < LISTENERS; i++)
         if (!listeners[i].id) {
             listeners[i].id = id, listeners[i].sel = a->mSelector, listeners[i].queue = q;
             listeners[i].block = Block_copy(b);
-            dac.listeners++;
+            hal_listeners++;
             return noErr;
         }
     CHECK(!"listener leak");
@@ -113,47 +163,52 @@ OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID id, const AudioObject
 OSStatus AudioObjectRemovePropertyListenerBlock(AudioObjectID id, const AudioObjectPropertyAddress *a,
                                                 dispatch_queue_t q, AudioObjectPropertyListenerBlock b) {
     (void)q;
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < LISTENERS; i++)
         if (listeners[i].id == id && listeners[i].sel == a->mSelector && listeners[i].block == b) {
             listeners[i].id = 0;
             Block_release(listeners[i].block);
-            dac.listeners--;
+            hal_listeners--;
             return noErr;
         }
     CHECK(!"removing an unknown listener");
 }
 
 OSStatus AudioDeviceCreateIOProcID(AudioObjectID id, AudioDeviceIOProc proc, void *ctx, AudioDeviceIOProcID *out) {
-    CHECK(id == dac.id && !dac.created);
-    if (dac.fail_create) return -1;
-    dac.proc = proc, dac.ctx = ctx, dac.created = true;
+    fake_dac *d = by_id(id);
+    CHECK(d && !d->created);
+    if (d->fail_create) return -1;
+    d->proc = proc, d->ctx = ctx, d->created = true;
     *out = proc;
     return noErr;
 }
 
+// After a replug the old ID is gone, yet the helper still cleans up with it.
+static fake_dac *by_id_or_first(AudioObjectID id) { return by_id(id) ? by_id(id) : &dac; }
+
 OSStatus AudioDeviceDestroyIOProcID(AudioObjectID id, AudioDeviceIOProcID proc) {
-    (void)id;
-    CHECK(proc == dac.proc);
-    dac.created = false;
+    fake_dac *d = by_id_or_first(id);
+    CHECK(proc == d->proc && d->created);
+    d->created = false;
     return noErr;
 }
 
 OSStatus AudioDeviceStart(AudioObjectID id, AudioDeviceIOProcID proc) {
-    CHECK(id == dac.id && proc == dac.proc && !dac.started);
-    if (dac.fail_start) return -1;
-    dac.starts++, dac.started = true;
+    fake_dac *d = by_id(id);
+    CHECK(d && proc == d->proc && !d->started);
+    if (d->fail_start) return -1;
+    d->starts++, d->started = true;
     return noErr;
 }
 
 OSStatus AudioDeviceStop(AudioObjectID id, AudioDeviceIOProcID proc) {
-    (void)id;
-    CHECK(proc == dac.proc && dac.started);
-    dac.stops++, dac.started = false;
+    fake_dac *d = by_id_or_first(id);
+    CHECK(proc == d->proc && d->started);
+    d->stops++, d->started = false;
     return noErr;
 }
 
 void hal_notify(AudioObjectID id, AudioObjectPropertySelector sel) {
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < LISTENERS; i++)
         if (listeners[i].id == id && listeners[i].sel == sel) {
             AudioObjectPropertyListenerBlock b = listeners[i].block;
             dispatch_sync(listeners[i].queue, ^{
@@ -163,20 +218,21 @@ void hal_notify(AudioObjectID id, AudioObjectPropertySelector sel) {
         }
 }
 
-void dac_plug(void) {
-    dac.plugged = true;
+void hal_plug(int i) {
+    dacs[i].plugged = true;
     hal_notify(kAudioObjectSystemObject, kAudioHardwarePropertyDevices);
 }
 
-void dac_unplug(void) {
-    dac.plugged = false;
+void hal_unplug(int i) {
+    dacs[i].plugged = false;
     hal_notify(kAudioObjectSystemObject, kAudioHardwarePropertyDevices);
 }
 
-void dac_render(double now_sample, uint64_t now_host, double scalar, double out_sample, float *out, UInt32 frames) {
+void hal_render(int i, double now_sample, uint64_t now_host, double scalar, double out_sample, float *out,
+                UInt32 frames) {
     AudioTimeStamp now = {.mSampleTime = now_sample, .mHostTime = now_host, .mRateScalar = scalar,
                           .mFlags = kAudioTimeStampSampleHostTimeValid | kAudioTimeStampRateScalarValid};
     AudioTimeStamp when = {.mSampleTime = out_sample, .mFlags = kAudioTimeStampSampleTimeValid};
     AudioBufferList list = {1, {{2, frames * 8, out}}}, in = {0};
-    CHECK(dac.proc(dac.id, &now, &in, &now, &list, &when, dac.ctx) == noErr);
+    CHECK(dacs[i].proc(dacs[i].id, &now, &in, &now, &list, &when, dacs[i].ctx) == noErr);
 }

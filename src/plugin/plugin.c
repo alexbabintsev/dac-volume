@@ -1,4 +1,4 @@
-// AudioServerPlugIn: the virtual "SU-1" output with a volume control.
+// AudioServerPlugIn: one virtual output with a volume control per USB DAC.
 //
 // Runs inside Core Audio's driver host. The audio path is one memcpy into
 // shared memory; gain is applied by the helper just before the DAC so that
@@ -9,49 +9,80 @@
 #include <math.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "dv_volume.h"
 #include "link.h"
-#include "su1_volume.h"
 
-enum { OBJ_PLUGIN = kAudioObjectPlugInObject, OBJ_DEVICE, OBJ_STREAM, OBJ_VOLUME, OBJ_MUTE };
+// Each published device owns four consecutive object IDs.
+enum { DEVICE, STREAM, VOLUME, MUTE, IDS_PER_DEVICE };
+#define OBJ_PLUGIN kAudioObjectPlugInObject
 
-#define DEVICE_NAME "SU-1"
-#define DEVICE_UID SU1_BUNDLE_ID ".device"
+#define UID_PREFIX DV_BUNDLE_ID ":"
+#define NAME_SUFFIX " \xE2\x80\x93 Volume" // " – Volume"
 #define ZERO_TS_PERIOD 16384u // frames; the HAL requires at least 10923
 #define START_TIMEOUT_MS 1000
 #define STORAGE_KEY CFSTR("state")
 #define STORAGE_DELAY_NS (NSEC_PER_SEC / 2)
-#define BYTES_PER_FRAME (SU1_CHANNELS * (UInt32)sizeof(float))
+#define BYTES_PER_FRAME (DV_CHANNELS * (UInt32)sizeof(float))
 
-static struct {
-    AudioServerPlugInHostRef host;
-    su1_shm *shm;
-    su1_link *link;
-    _Atomic UInt32 refs;
+typedef struct {
+    // Object ID of the device, 0 while its DAC is absent. IDs are never reused.
+    _Atomic AudioObjectID id;
+    dv_shm *shm;
 
-    pthread_mutex_t lock; // protects this block; never held while calling the host
-    su1_info dev;         // what the host currently sees
-    su1_info pending;     // applied in PerformDeviceConfigurationChange
+    // Protected by g.lock.
+    dv_device dev;     // what the host currently sees
+    dv_device pending; // applied in PerformDeviceConfigurationChange
     UInt32 io_count;
     Float32 volume; // slider position
     bool mute;
-    bool save_scheduled;
 
     os_unfair_lock clock_lock; // protects this block; taken on the IO thread, held for nanoseconds
-    su1_clock fallback;        // free-running clock used until the DAC reports its own
+    dv_clock fallback;         // free-running clock used until the DAC reports its own
     uint64_t stale_epoch;      // epoch left over from before StartIO
     uint64_t seed;
     uint64_t zero_index;
     uint64_t zero_host;
 
     _Atomic uint64_t epoch; // timeline the host is currently on
-} g = {.lock = PTHREAD_MUTEX_INITIALIZER, .clock_lock = OS_UNFAIR_LOCK_INIT};
+} slot_t;
+
+static struct {
+    AudioServerPlugInHostRef host;
+    dv_link *link;
+    _Atomic UInt32 refs;
+    slot_t slots[DV_MAX_DEVICES];
+
+    pthread_mutex_t lock; // never held while calling the host
+    AudioObjectID next_id;
+    CFMutableDictionaryRef saved; // DAC key -> {volume, mute}, also for absent DACs
+    bool save_scheduled;
+} g = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 static AudioServerPlugInDriverInterface g_interface;
 static AudioServerPlugInDriverInterface *g_interface_ptr = &g_interface;
 #define DRIVER ((AudioServerPlugInDriverRef)&g_interface_ptr)
+
+// Finds the device an object belongs to. `part` is DEVICE, STREAM, ...
+static slot_t *find_object(AudioObjectID object, UInt32 *part) {
+    for (int i = 0; i < DV_MAX_DEVICES; i++) {
+        AudioObjectID id = atomic_load_explicit(&g.slots[i].id, memory_order_acquire);
+        if (id && object >= id && object - id < IDS_PER_DEVICE) {
+            *part = object - id;
+            return &g.slots[i];
+        }
+    }
+    return NULL;
+}
+
+static slot_t *find_device(AudioServerPlugInDriverRef d, AudioObjectID object) {
+    UInt32 part;
+    slot_t *s = d == DRIVER ? find_object(object, &part) : NULL;
+    return s && part == DEVICE ? s : NULL;
+}
 
 static double ticks_per_second(void) {
     mach_timebase_info_data_t tb;
@@ -61,40 +92,59 @@ static double ticks_per_second(void) {
 
 // ---------------------------------------------------------------- volume state
 
-static void apply_gain_locked(void) { su1_gain_set(g.shm, g.mute ? 0.0f : su1_scalar_to_gain(g.volume)); }
+static void apply_gain_locked(slot_t *s) { dv_gain_set(s->shm, s->mute ? 0.0f : dv_scalar_to_gain(s->volume)); }
+
+static CFStringRef copy_key(const slot_t *s) {
+    return CFStringCreateWithCString(NULL, s->dev.key, kCFStringEncodingUTF8);
+}
+
+static void remember_locked(const slot_t *s) {
+    CFStringRef key = copy_key(s);
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberFloat32Type, &s->volume);
+    const void *keys[] = {CFSTR("volume"), CFSTR("mute")};
+    const void *values[] = {number, s->mute ? kCFBooleanTrue : kCFBooleanFalse};
+    CFDictionaryRef state = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(g.saved, key, state);
+    CFRelease(state);
+    CFRelease(number);
+    CFRelease(key);
+}
+
+static void recall_locked(slot_t *s) {
+    s->volume = DV_DEFAULT_SCALAR;
+    s->mute = false;
+    CFStringRef key = copy_key(s);
+    CFTypeRef state = CFDictionaryGetValue(g.saved, key);
+    CFRelease(key);
+    if (!state || CFGetTypeID(state) != CFDictionaryGetTypeID()) return;
+    CFTypeRef volume = CFDictionaryGetValue(state, CFSTR("volume"));
+    Float32 v;
+    if (volume && CFGetTypeID(volume) == CFNumberGetTypeID() &&
+        CFNumberGetValue(volume, kCFNumberFloat32Type, &v) && v >= 0.0f && v <= 1.0f)
+        s->volume = v;
+    s->mute = CFDictionaryGetValue(state, CFSTR("mute")) == kCFBooleanTrue;
+}
 
 static void save_state(void) {
     pthread_mutex_lock(&g.lock);
     g.save_scheduled = false;
-    Float32 volume = g.volume;
-    bool mute = g.mute;
+    for (int i = 0; i < DV_MAX_DEVICES; i++)
+        if (g.slots[i].id) remember_locked(&g.slots[i]);
+    CFDictionaryRef copy = CFDictionaryCreateCopy(NULL, g.saved);
     pthread_mutex_unlock(&g.lock);
-
-    CFNumberRef number = CFNumberCreate(NULL, kCFNumberFloat32Type, &volume);
-    const void *keys[] = {CFSTR("volume"), CFSTR("mute")};
-    const void *values[] = {number, mute ? kCFBooleanTrue : kCFBooleanFalse};
-    CFDictionaryRef dict = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    g.host->WriteToStorage(g.host, STORAGE_KEY, dict);
-    CFRelease(dict);
-    CFRelease(number);
+    g.host->WriteToStorage(g.host, STORAGE_KEY, copy);
+    CFRelease(copy);
 }
 
 static void load_state(void) {
-    g.volume = SU1_DEFAULT_SCALAR;
-    g.mute = false;
     CFPropertyListRef data = NULL;
-    if (g.host->CopyFromStorage(g.host, STORAGE_KEY, &data) != noErr || !data) return;
-    if (CFGetTypeID(data) == CFDictionaryGetTypeID()) {
-        CFTypeRef volume = CFDictionaryGetValue(data, CFSTR("volume"));
-        CFTypeRef mute = CFDictionaryGetValue(data, CFSTR("mute"));
-        Float32 v;
-        if (volume && CFGetTypeID(volume) == CFNumberGetTypeID() &&
-            CFNumberGetValue(volume, kCFNumberFloat32Type, &v) && v >= 0.0f && v <= 1.0f)
-            g.volume = v;
-        g.mute = mute == kCFBooleanTrue;
-    }
-    CFRelease(data);
+    OSStatus err = g.host->CopyFromStorage(g.host, STORAGE_KEY, &data);
+    if (!err && data && CFGetTypeID(data) == CFDictionaryGetTypeID())
+        g.saved = CFDictionaryCreateMutableCopy(NULL, 0, data);
+    else
+        g.saved = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (data) CFRelease(data);
 }
 
 // Writing once the slider has settled keeps dragging it cheap.
@@ -107,14 +157,14 @@ static void schedule_save_locked(void) {
                    });
 }
 
-static void set_volume(Float32 scalar) {
+static void set_volume(slot_t *s, AudioObjectID object, Float32 scalar) {
     if (!(scalar >= 0.0f)) scalar = 0.0f;
     if (scalar > 1.0f) scalar = 1.0f;
     pthread_mutex_lock(&g.lock);
-    bool changed = scalar != g.volume;
+    bool changed = object == s->id + VOLUME && scalar != s->volume; // the slot may just have changed hands
     if (changed) {
-        g.volume = scalar;
-        apply_gain_locked();
+        s->volume = scalar;
+        apply_gain_locked(s);
         schedule_save_locked();
     }
     pthread_mutex_unlock(&g.lock);
@@ -123,49 +173,85 @@ static void set_volume(Float32 scalar) {
         {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
         {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
     };
-    g.host->PropertiesChanged(g.host, OBJ_VOLUME, 2, what);
+    g.host->PropertiesChanged(g.host, object, 2, what);
 }
 
-static void set_mute(bool mute) {
+static void set_mute(slot_t *s, AudioObjectID object, bool mute) {
     pthread_mutex_lock(&g.lock);
-    bool changed = mute != g.mute;
+    bool changed = object == s->id + MUTE && mute != s->mute;
     if (changed) {
-        g.mute = mute;
-        apply_gain_locked();
+        s->mute = mute;
+        apply_gain_locked(s);
         schedule_save_locked();
     }
     pthread_mutex_unlock(&g.lock);
     if (!changed) return;
     const AudioObjectPropertyAddress what = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal,
                                              kAudioObjectPropertyElementMain};
-    g.host->PropertiesChanged(g.host, OBJ_MUTE, 1, &what);
+    g.host->PropertiesChanged(g.host, object, 1, &what);
 }
 
 // -------------------------------------------------------------- helper updates
 
-static void on_info(const su1_info *info) {
-    enum { NOTHING, LIST_CHANGED, RECONFIGURE } action = NOTHING;
+static const dv_device *find_key(const dv_list *list, const char *key) {
+    for (uint32_t i = 0; i < list->count; i++)
+        if (!strcmp(list->devices[i].key, key)) return &list->devices[i];
+    return NULL;
+}
+
+static slot_t *find_published(const char *key) {
+    for (int i = 0; i < DV_MAX_DEVICES; i++)
+        if (g.slots[i].id && !strcmp(g.slots[i].dev.key, key)) return &g.slots[i];
+    return NULL;
+}
+
+static void publish_locked(const dv_device *dev) {
+    slot_t *s = g.slots; // there are as many slots as a list can have devices, so one is free
+    while (s->id) s++;
+    s->dev = *dev;
+    s->pending = *dev;
+    s->io_count = 0;
+    recall_locked(s);
+    apply_gain_locked(s);
+    atomic_store_explicit(&s->id, g.next_id, memory_order_release);
+    g.next_id += IDS_PER_DEVICE;
+}
+
+static void on_list(const dv_list *list) {
+    AudioObjectID reconfigure[DV_MAX_DEVICES];
+    int count = 0;
+    bool changed = false;
 
     pthread_mutex_lock(&g.lock);
-    g.pending = *info; // always the latest, even if a reconfiguration is already under way
-    if (info->present != g.dev.present) {
-        g.dev = *info;
-        g.io_count = 0; // the host drops all IO together with the device
-        action = LIST_CHANGED;
-    } else if (info->present && !su1_info_equal(info, &g.dev)) {
-        action = RECONFIGURE;
+    for (int i = 0; i < DV_MAX_DEVICES; i++) {
+        slot_t *s = &g.slots[i];
+        if (!s->id || find_key(list, s->dev.key)) continue;
+        remember_locked(s);
+        if (s->io_count) dv_link_run(g.link, (uint32_t)i, s->dev.key, false); // the host will not say so any more
+        atomic_store_explicit(&s->id, 0, memory_order_release);
+        changed = true;
+    }
+    for (uint32_t i = 0; i < list->count; i++) {
+        const dv_device *dev = &list->devices[i];
+        slot_t *s = find_published(dev->key);
+        if (!s) {
+            publish_locked(dev);
+            changed = true;
+        } else {
+            s->pending = *dev; // always the latest, even if a reconfiguration is already under way
+            if (!dv_device_equal(dev, &s->dev)) reconfigure[count++] = s->id;
+        }
     }
     pthread_mutex_unlock(&g.lock);
 
-    if (action == LIST_CHANGED) {
+    if (changed) {
         const AudioObjectPropertyAddress what[] = {
             {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
             {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
         };
         g.host->PropertiesChanged(g.host, OBJ_PLUGIN, 2, what);
-    } else if (action == RECONFIGURE) {
-        g.host->RequestDeviceConfigurationChange(g.host, OBJ_DEVICE, 0, NULL);
     }
+    for (int i = 0; i < count; i++) g.host->RequestDeviceConfigurationChange(g.host, reconfigure[i], 0, NULL);
 }
 
 // ------------------------------------------------------------------ properties
@@ -178,7 +264,7 @@ static AudioStreamBasicDescription format_for(Float64 rate) {
         .mBytesPerPacket = BYTES_PER_FRAME,
         .mFramesPerPacket = 1,
         .mBytesPerFrame = BYTES_PER_FRAME,
-        .mChannelsPerFrame = SU1_CHANNELS,
+        .mChannelsPerFrame = DV_CHANNELS,
         .mBitsPerChannel = 32,
     };
 }
@@ -200,15 +286,31 @@ static OSStatus put(const void *data, UInt32 item, UInt32 count, UInt32 cap, UIn
         return put(&v_, sizeof v_, 1, cap, size, out);              \
     } while (0)
 #define PUT_LIST(array, count) return put(array, sizeof *(array), count, cap, size, out)
-#define PUT_STRING(text) PUT(CFStringRef, (out && cap >= sizeof(CFStringRef)) ? CFRetain(CFSTR(text)) : NULL)
+// The caller owns the string, so it is only created when it can be handed over.
+#define PUT_STRING(text)                                                                                     \
+    PUT(CFStringRef, out && cap >= sizeof(CFStringRef)                                                       \
+                         ? CFStringCreateWithCString(NULL, text, kCFStringEncodingUTF8)                      \
+                         : NULL)
 
 static bool wants_output(AudioObjectPropertyScope scope) {
     return scope == kAudioObjectPropertyScopeGlobal || scope == kAudioObjectPropertyScopeOutput;
 }
 
-static OSStatus get_plugin(const AudioObjectPropertyAddress *a, const su1_info *dev, UInt32 qsize, const void *qual,
-                           UInt32 cap, UInt32 *size, void *out) {
-    const AudioObjectID device = OBJ_DEVICE;
+static AudioObjectID device_for_uid(CFStringRef uid) {
+    char text[sizeof UID_PREFIX + DV_TEXT];
+    AudioObjectID id = kAudioObjectUnknown;
+    if (!CFStringGetCString(uid, text, sizeof text, kCFStringEncodingUTF8) ||
+        strncmp(text, UID_PREFIX, strlen(UID_PREFIX)))
+        return id;
+    pthread_mutex_lock(&g.lock);
+    const slot_t *s = find_published(text + strlen(UID_PREFIX));
+    if (s) id = s->id;
+    pthread_mutex_unlock(&g.lock);
+    return id;
+}
+
+static OSStatus get_plugin(const AudioObjectPropertyAddress *a, UInt32 qsize, const void *qual, UInt32 cap,
+                           UInt32 *size, void *out) {
     switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioPlugInClassID);
@@ -216,43 +318,49 @@ static OSStatus get_plugin(const AudioObjectPropertyAddress *a, const su1_info *
         case kAudioObjectPropertyManufacturer: PUT_STRING("alexbabintsev");
         case kAudioPlugInPropertyResourceBundle: PUT_STRING("");
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList: PUT_LIST(&device, dev->present ? 1 : 0);
-        case kAudioPlugInPropertyTranslateUIDToDevice: {
+        case kAudioPlugInPropertyDeviceList: {
+            AudioObjectID ids[DV_MAX_DEVICES];
+            UInt32 count = 0;
+            for (int i = 0; i < DV_MAX_DEVICES; i++) {
+                AudioObjectID id = g.slots[i].id;
+                if (id) ids[count++] = id;
+            }
+            PUT_LIST(ids, count);
+        }
+        case kAudioPlugInPropertyTranslateUIDToDevice:
             if (!out) PUT(AudioObjectID, kAudioObjectUnknown);
             if (qsize != sizeof(CFStringRef) || !qual || !*(const CFStringRef *)qual)
                 return kAudioHardwareBadPropertySizeError;
-            bool match = dev->present && CFEqual(*(const CFStringRef *)qual, CFSTR(DEVICE_UID));
-            PUT(AudioObjectID, match ? OBJ_DEVICE : kAudioObjectUnknown);
-        }
+            PUT(AudioObjectID, device_for_uid(*(const CFStringRef *)qual));
     }
     return kAudioHardwareUnknownPropertyError;
 }
 
-static OSStatus get_device(const AudioObjectPropertyAddress *a, const su1_info *dev, UInt32 cap, UInt32 *size,
-                           void *out) {
-    static const AudioObjectID owned[] = {OBJ_STREAM, OBJ_VOLUME, OBJ_MUTE};
+static OSStatus get_device(AudioObjectID id, const AudioObjectPropertyAddress *a, const dv_device *dev, bool running,
+                           UInt32 cap, UInt32 *size, void *out) {
+    const AudioObjectID owned[] = {id + STREAM, id + VOLUME, id + MUTE};
     const bool output = wants_output(a->mScope);
+    char text[sizeof UID_PREFIX + sizeof NAME_SUFFIX + DV_TEXT];
     switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, OBJ_PLUGIN);
-        case kAudioObjectPropertyName: PUT_STRING(DEVICE_NAME);
-        case kAudioObjectPropertyManufacturer: PUT_STRING("SMSL");
-        case kAudioDevicePropertyDeviceUID: PUT_STRING(DEVICE_UID);
-        case kAudioDevicePropertyModelUID: PUT_STRING(SU1_BUNDLE_ID ".model");
+        case kAudioObjectPropertyName:
+            snprintf(text, sizeof text, "%s" NAME_SUFFIX, dev->name);
+            PUT_STRING(text);
+        case kAudioObjectPropertyManufacturer: PUT_STRING("alexbabintsev");
+        case kAudioDevicePropertyDeviceUID:
+            snprintf(text, sizeof text, UID_PREFIX "%s", dev->key);
+            PUT_STRING(text);
+        case kAudioDevicePropertyModelUID: PUT_STRING(DV_BUNDLE_ID ".model");
         case kAudioObjectPropertyOwnedObjects: PUT_LIST(owned, output ? 3 : 0);
         case kAudioDevicePropertyStreams: PUT_LIST(owned, output ? 1 : 0);
         case kAudioObjectPropertyControlList: PUT_LIST(owned + 1, 2);
-        case kAudioDevicePropertyRelatedDevices: PUT(AudioObjectID, OBJ_DEVICE);
+        case kAudioDevicePropertyRelatedDevices: PUT(AudioObjectID, id);
         case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeVirtual);
         case kAudioDevicePropertyClockDomain: PUT(UInt32, 0);
-        case kAudioDevicePropertyDeviceIsAlive: PUT(UInt32, dev->present);
-        case kAudioDevicePropertyDeviceIsRunning: {
-            pthread_mutex_lock(&g.lock);
-            UInt32 running = g.io_count > 0;
-            pthread_mutex_unlock(&g.lock);
-            PUT(UInt32, running);
-        }
+        case kAudioDevicePropertyDeviceIsAlive: PUT(UInt32, 1);
+        case kAudioDevicePropertyDeviceIsRunning: PUT(UInt32, running);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: PUT(UInt32, output);
         case kAudioDevicePropertyLatency: PUT(UInt32, output ? dev->latency : 0);
@@ -264,7 +372,7 @@ static OSStatus get_device(const AudioObjectPropertyAddress *a, const su1_info *
         case kAudioDevicePropertyClockIsStable: PUT(UInt32, 1);
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, dev->rate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
-            AudioValueRange ranges[SU1_MAX_RATES];
+            AudioValueRange ranges[DV_MAX_RATES];
             for (UInt32 i = 0; i < dev->rate_count; i++) ranges[i] = (AudioValueRange){dev->rates[i], dev->rates[i]};
             PUT_LIST(ranges, dev->rate_count);
         }
@@ -278,12 +386,12 @@ static OSStatus get_device(const AudioObjectPropertyAddress *a, const su1_info *
     return kAudioHardwareUnknownPropertyError;
 }
 
-static OSStatus get_stream(const AudioObjectPropertyAddress *a, const su1_info *dev, UInt32 cap, UInt32 *size,
-                           void *out) {
+static OSStatus get_stream(AudioObjectID device, const AudioObjectPropertyAddress *a, const dv_device *dev, UInt32 cap,
+                           UInt32 *size, void *out) {
     switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioStreamClassID);
-        case kAudioObjectPropertyOwner: PUT(AudioObjectID, OBJ_DEVICE);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, device);
         case kAudioObjectPropertyOwnedObjects: PUT_LIST((const AudioObjectID *)&(AudioObjectID){0}, 0);
         case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
         case kAudioStreamPropertyDirection: PUT(UInt32, 0);
@@ -294,7 +402,7 @@ static OSStatus get_stream(const AudioObjectPropertyAddress *a, const su1_info *
         case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, format_for(dev->rate));
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-            AudioStreamRangedDescription formats[SU1_MAX_RATES];
+            AudioStreamRangedDescription formats[DV_MAX_RATES];
             for (UInt32 i = 0; i < dev->rate_count; i++)
                 formats[i] = (AudioStreamRangedDescription){format_for(dev->rates[i]), {dev->rates[i], dev->rates[i]}};
             PUT_LIST(formats, dev->rate_count);
@@ -303,20 +411,14 @@ static OSStatus get_stream(const AudioObjectPropertyAddress *a, const su1_info *
     return kAudioHardwareUnknownPropertyError;
 }
 
-static OSStatus get_control(AudioObjectID object, const AudioObjectPropertyAddress *a, UInt32 cap, UInt32 *size,
-                            void *out) {
-    const bool is_volume = object == OBJ_VOLUME;
-    pthread_mutex_lock(&g.lock);
-    const Float32 volume = g.volume;
-    const bool mute = g.mute;
-    pthread_mutex_unlock(&g.lock);
-
+static OSStatus get_control(AudioObjectID device, bool is_volume, Float32 volume, bool mute,
+                            const AudioObjectPropertyAddress *a, UInt32 cap, UInt32 *size, void *out) {
     switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass:
             PUT(AudioClassID, is_volume ? kAudioLevelControlClassID : kAudioBooleanControlClassID);
         case kAudioObjectPropertyClass:
             PUT(AudioClassID, is_volume ? kAudioVolumeControlClassID : kAudioMuteControlClassID);
-        case kAudioObjectPropertyOwner: PUT(AudioObjectID, OBJ_DEVICE);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, device);
         case kAudioObjectPropertyOwnedObjects: PUT_LIST((const AudioObjectID *)&(AudioObjectID){0}, 0);
         case kAudioControlPropertyScope: PUT(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: PUT(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
@@ -325,10 +427,10 @@ static OSStatus get_control(AudioObjectID object, const AudioObjectPropertyAddre
         Float32 in = out && cap >= sizeof(Float32) ? *(Float32 *)out : 0; // the two conversions work in place
         switch (a->mSelector) {
             case kAudioLevelControlPropertyScalarValue: PUT(Float32, volume);
-            case kAudioLevelControlPropertyDecibelValue: PUT(Float32, su1_scalar_to_db(volume));
-            case kAudioLevelControlPropertyDecibelRange: PUT(AudioValueRange, {SU1_DB_MIN, SU1_DB_MAX});
-            case kAudioLevelControlPropertyConvertScalarToDecibels: PUT(Float32, su1_scalar_to_db(in));
-            case kAudioLevelControlPropertyConvertDecibelsToScalar: PUT(Float32, su1_db_to_scalar(in));
+            case kAudioLevelControlPropertyDecibelValue: PUT(Float32, dv_scalar_to_db(volume));
+            case kAudioLevelControlPropertyDecibelRange: PUT(AudioValueRange, {DV_DB_MIN, DV_DB_MAX});
+            case kAudioLevelControlPropertyConvertScalarToDecibels: PUT(Float32, dv_scalar_to_db(in));
+            case kAudioLevelControlPropertyConvertDecibelsToScalar: PUT(Float32, dv_db_to_scalar(in));
         }
     } else if (a->mSelector == kAudioBooleanControlPropertyValue) {
         PUT(UInt32, mute);
@@ -338,18 +440,26 @@ static OSStatus get_control(AudioObjectID object, const AudioObjectPropertyAddre
 
 static OSStatus get_property(AudioObjectID object, const AudioObjectPropertyAddress *a, UInt32 qsize,
                              const void *qual, UInt32 cap, UInt32 *size, void *out) {
+    if (object == OBJ_PLUGIN) return get_plugin(a, qsize, qual, cap, size, out);
+
+    UInt32 part;
     pthread_mutex_lock(&g.lock);
-    const su1_info dev = g.dev;
+    const slot_t *s = find_object(object, &part);
+    if (!s) {
+        pthread_mutex_unlock(&g.lock);
+        return kAudioHardwareBadObjectError;
+    }
+    const dv_device dev = s->dev;
+    const Float32 volume = s->volume;
+    const bool mute = s->mute, running = s->io_count > 0;
     pthread_mutex_unlock(&g.lock);
 
-    switch (object) {
-        case OBJ_PLUGIN: return get_plugin(a, &dev, qsize, qual, cap, size, out);
-        case OBJ_DEVICE: return get_device(a, &dev, cap, size, out);
-        case OBJ_STREAM: return get_stream(a, &dev, cap, size, out);
-        case OBJ_VOLUME:
-        case OBJ_MUTE: return get_control(object, a, cap, size, out);
+    const AudioObjectID device = object - part;
+    switch (part) {
+        case DEVICE: return get_device(device, a, &dev, running, cap, size, out);
+        case STREAM: return get_stream(device, a, &dev, cap, size, out);
+        default: return get_control(device, part == VOLUME, volume, mute, a, cap, size, out);
     }
-    return kAudioHardwareBadObjectError;
 }
 
 static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID object, pid_t pid,
@@ -397,15 +507,17 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
     return get_property(object, a, qsize, qual, cap, size, out);
 }
 
-// The DAC is switched first. Its confirmation arrives through on_info(), which
+// The DAC is switched first. Its confirmation arrives through on_list(), which
 // then reconfigures this device, so nothing here waits for another process.
-static OSStatus request_rate(Float64 rate) {
+static OSStatus request_rate(const slot_t *s, Float64 rate) {
+    char key[DV_TEXT];
     pthread_mutex_lock(&g.lock);
-    bool known = false, same = rate == g.dev.rate;
-    for (UInt32 i = 0; i < g.dev.rate_count; i++) known |= g.dev.rates[i] == rate;
+    bool known = false, same = rate == s->dev.rate;
+    for (UInt32 i = 0; i < s->dev.rate_count; i++) known |= s->dev.rates[i] == rate;
+    strlcpy(key, s->dev.key, sizeof key);
     pthread_mutex_unlock(&g.lock);
     if (!known) return kAudioDeviceUnsupportedFormatError;
-    if (!same) su1_link_set_rate(g.link, rate);
+    if (!same) dv_link_set_rate(g.link, key, rate);
     return noErr;
 }
 
@@ -422,20 +534,24 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
     get_property(object, a, 0, NULL, 0, &expected, NULL);
     if (size != expected) return kAudioHardwareBadPropertySizeError;
 
+    UInt32 part;
+    slot_t *s = find_object(object, &part);
+    if (!s) return kAudioHardwareBadObjectError; // unplugged this very moment
+
     switch (a->mSelector) {
-        case kAudioDevicePropertyNominalSampleRate: return request_rate(*(const Float64 *)data);
-        case kAudioLevelControlPropertyScalarValue: set_volume(*(const Float32 *)data); return noErr;
+        case kAudioDevicePropertyNominalSampleRate: return request_rate(s, *(const Float64 *)data);
+        case kAudioLevelControlPropertyScalarValue: set_volume(s, object, *(const Float32 *)data); return noErr;
         case kAudioLevelControlPropertyDecibelValue:
-            set_volume(su1_db_to_scalar(*(const Float32 *)data));
+            set_volume(s, object, dv_db_to_scalar(*(const Float32 *)data));
             return noErr;
-        case kAudioBooleanControlPropertyValue: set_mute(*(const UInt32 *)data != 0); return noErr;
+        case kAudioBooleanControlPropertyValue: set_mute(s, object, *(const UInt32 *)data != 0); return noErr;
         default: { // stream format: only the sample rate can differ
             const AudioStreamBasicDescription *want = data, ours = format_for(want->mSampleRate);
             if (want->mFormatID != ours.mFormatID || want->mFormatFlags != ours.mFormatFlags ||
                 want->mBytesPerFrame != ours.mBytesPerFrame || want->mChannelsPerFrame != ours.mChannelsPerFrame ||
                 want->mBitsPerChannel != ours.mBitsPerChannel)
                 return kAudioDeviceUnsupportedFormatError;
-            return request_rate(want->mSampleRate);
+            return request_rate(s, want->mSampleRate);
         }
     }
 }
@@ -445,92 +561,100 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obje
 // Waits for the DAC clock so that playback begins on the final timeline. If the
 // helper is slow or gone, IO still starts on the fallback clock (silent) and
 // moves over by itself once the DAC clock shows up.
-static void wait_for_clock(uint64_t stale) {
-    su1_clock c;
+static void wait_for_clock(dv_shm *shm, uint64_t stale) {
+    dv_clock c;
     for (int ms = 0; ms < START_TIMEOUT_MS; ms++) {
-        if (su1_clock_read(g.shm, &c) && c.epoch != stale) return;
+        if (dv_clock_read(shm, &c) && c.epoch != stale) return;
         usleep(1000);
     }
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID device, UInt32 client) {
     (void)client;
-    if (d != DRIVER || device != OBJ_DEVICE) return kAudioHardwareBadObjectError;
-
     pthread_mutex_lock(&g.lock);
-    if (!g.dev.present) {
+    slot_t *s = find_device(d, device);
+    if (!s) {
         pthread_mutex_unlock(&g.lock);
-        return kAudioHardwareNotRunningError;
+        return kAudioHardwareBadObjectError;
     }
-    bool first = g.io_count++ == 0;
-    Float64 rate = g.dev.rate;
+    const bool first = s->io_count++ == 0;
+    const Float64 rate = s->dev.rate;
+    char key[DV_TEXT];
+    strlcpy(key, s->dev.key, sizeof key);
     pthread_mutex_unlock(&g.lock);
     if (!first) return noErr;
 
-    su1_clock c = {0};
-    su1_clock_read(g.shm, &c);
-    os_unfair_lock_lock(&g.clock_lock);
-    g.stale_epoch = c.epoch;
-    g.fallback = (su1_clock){.host = mach_absolute_time(), .tpf = ticks_per_second() / rate};
-    g.seed++;
-    g.zero_index = 0;
-    g.zero_host = g.fallback.host;
-    atomic_store_explicit(&g.epoch, 0, memory_order_relaxed);
-    os_unfair_lock_unlock(&g.clock_lock);
+    dv_clock c = {0};
+    dv_clock_read(s->shm, &c);
+    os_unfair_lock_lock(&s->clock_lock);
+    s->stale_epoch = c.epoch;
+    s->fallback = (dv_clock){.host = mach_absolute_time(), .tpf = ticks_per_second() / rate};
+    s->seed++;
+    s->zero_index = 0;
+    s->zero_host = s->fallback.host;
+    atomic_store_explicit(&s->epoch, 0, memory_order_relaxed);
+    os_unfair_lock_unlock(&s->clock_lock);
 
-    su1_link_run(g.link, true);
-    wait_for_clock(c.epoch);
+    dv_link_run(g.link, (uint32_t)(s - g.slots), key, true);
+    wait_for_clock(s->shm, c.epoch);
     return noErr;
 }
 
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID device, UInt32 client) {
     (void)client;
-    if (d != DRIVER || device != OBJ_DEVICE) return kAudioHardwareBadObjectError;
+    char key[DV_TEXT];
     pthread_mutex_lock(&g.lock);
-    bool last = g.io_count == 1;
-    if (g.io_count) g.io_count--;
+    slot_t *s = find_device(d, device);
+    if (!s) {
+        pthread_mutex_unlock(&g.lock);
+        return kAudioHardwareBadObjectError;
+    }
+    const bool last = s->io_count == 1;
+    if (s->io_count) s->io_count--;
+    strlcpy(key, s->dev.key, sizeof key);
     pthread_mutex_unlock(&g.lock);
-    if (last) su1_link_run(g.link, false);
+    if (last) dv_link_run(g.link, (uint32_t)(s - g.slots), key, false);
     return noErr;
 }
 
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID device, UInt32 client, Float64 *sample,
                                  UInt64 *host, UInt64 *seed) {
     (void)client;
-    if (d != DRIVER || device != OBJ_DEVICE) return kAudioHardwareBadObjectError;
+    slot_t *s = find_device(d, device);
+    if (!s) return kAudioHardwareBadObjectError;
 
-    su1_clock c;
-    bool have = su1_clock_read(g.shm, &c);
+    dv_clock c;
+    bool have = dv_clock_read(s->shm, &c);
 
-    os_unfair_lock_lock(&g.clock_lock);
+    os_unfair_lock_lock(&s->clock_lock);
     if (have) {
-        if (c.epoch == g.stale_epoch) c = g.fallback;
-        bool restarted = c.epoch != atomic_load_explicit(&g.epoch, memory_order_relaxed);
+        if (c.epoch == s->stale_epoch) c = s->fallback;
+        bool restarted = c.epoch != atomic_load_explicit(&s->epoch, memory_order_relaxed);
         if (restarted) {
-            g.seed++;
-            atomic_store_explicit(&g.epoch, c.epoch, memory_order_relaxed);
+            s->seed++;
+            atomic_store_explicit(&s->epoch, c.epoch, memory_order_relaxed);
         }
         // Latest period boundary that is not in the future. An announced boundary
         // is never revised, only followed by the next one.
         double elapsed = (double)(int64_t)(mach_absolute_time() - c.host);
         double frame = c.frame + elapsed / c.tpf;
         uint64_t index = frame > 0 ? (uint64_t)(frame / ZERO_TS_PERIOD) : 0;
-        if (restarted || index > g.zero_index) {
-            g.zero_index = index;
-            g.zero_host = c.host + (uint64_t)(int64_t)llround(((double)(index * ZERO_TS_PERIOD) - c.frame) * c.tpf);
+        if (restarted || index > s->zero_index) {
+            s->zero_index = index;
+            s->zero_host = c.host + (uint64_t)(int64_t)llround(((double)(index * ZERO_TS_PERIOD) - c.frame) * c.tpf);
         }
     }
-    *sample = (Float64)(g.zero_index * ZERO_TS_PERIOD);
-    *host = g.zero_host;
-    *seed = g.seed;
-    os_unfair_lock_unlock(&g.clock_lock);
+    *sample = (Float64)(s->zero_index * ZERO_TS_PERIOD);
+    *host = s->zero_host;
+    *seed = s->seed;
+    os_unfair_lock_unlock(&s->clock_lock);
     return noErr;
 }
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID device, UInt32 client, UInt32 op,
                                   Boolean *will, Boolean *in_place) {
     (void)client;
-    if (d != DRIVER || device != OBJ_DEVICE) return kAudioHardwareBadObjectError;
+    if (!find_device(d, device)) return kAudioHardwareBadObjectError;
     if (will) *will = op == kAudioServerPlugInIOOperationWriteMix;
     if (in_place) *in_place = true;
     return noErr;
@@ -539,17 +663,18 @@ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID de
 static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID device, UInt32 client, UInt32 op,
                                  UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle) {
     (void)client, (void)op, (void)frames, (void)cycle;
-    return d == DRIVER && device == OBJ_DEVICE ? noErr : kAudioHardwareBadObjectError;
+    return find_device(d, device) ? noErr : kAudioHardwareBadObjectError;
 }
 
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID device, AudioObjectID stream, UInt32 client,
                               UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle, void *main_buffer,
                               void *secondary) {
     (void)client, (void)secondary;
-    if (d != DRIVER || device != OBJ_DEVICE || stream != OBJ_STREAM) return kAudioHardwareBadObjectError;
+    slot_t *s = find_device(d, device);
+    if (!s || stream != device + STREAM) return kAudioHardwareBadObjectError;
     if (op == kAudioServerPlugInIOOperationWriteMix && cycle->mOutputTime.mSampleTime >= 0)
-        su1_ring_write(g.shm, atomic_load_explicit(&g.epoch, memory_order_relaxed),
-                       (uint64_t)llround(cycle->mOutputTime.mSampleTime), main_buffer, frames);
+        dv_ring_write(s->shm, atomic_load_explicit(&s->epoch, memory_order_relaxed),
+                      (uint64_t)llround(cycle->mOutputTime.mSampleTime), main_buffer, frames);
     return noErr;
 }
 
@@ -557,31 +682,33 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID device
 
 static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRef host) {
     if (d != DRIVER) return kAudioHardwareBadObjectError;
-    void *mem = mmap(NULL, sizeof(su1_shm), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+    void *mem = mmap(NULL, DV_MAX_DEVICES * sizeof(dv_shm), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
     if (mem == MAP_FAILED) return kAudioHardwareUnspecifiedError;
-    su1_shm_init(mem);
+    for (int i = 0; i < DV_MAX_DEVICES; i++) {
+        g.slots[i] = (slot_t){.shm = (dv_shm *)mem + i, .clock_lock = OS_UNFAIR_LOCK_INIT};
+        dv_shm_init(g.slots[i].shm);
+    }
     g.host = host;
-    g.shm = mem;
+    g.next_id = OBJ_PLUGIN + 1;
     load_state();
-    apply_gain_locked();
-    g.link = su1_link_open(g.shm, on_info); // the device appears once the helper reports the DAC
+    g.link = dv_link_open(mem, on_list); // devices appear once the helper reports them
     return noErr;
 }
 
 static OSStatus PerformDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID device, UInt64 action,
                                                  void *info) {
     (void)action, (void)info;
-    if (d != DRIVER || device != OBJ_DEVICE) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&g.lock);
-    g.dev = g.pending;
+    slot_t *s = find_device(d, device);
+    if (s) s->dev = s->pending;
     pthread_mutex_unlock(&g.lock);
-    return noErr;
+    return s ? noErr : kAudioHardwareBadObjectError;
 }
 
 static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID device, UInt64 action,
                                                void *info) {
     (void)action, (void)info;
-    return d == DRIVER && device == OBJ_DEVICE ? noErr : kAudioHardwareBadObjectError;
+    return find_device(d, device) ? noErr : kAudioHardwareBadObjectError;
 }
 
 static OSStatus CreateDevice(AudioServerPlugInDriverRef d, CFDictionaryRef desc,
@@ -598,7 +725,7 @@ static OSStatus DestroyDevice(AudioServerPlugInDriverRef d, AudioObjectID device
 static OSStatus DeviceClient(AudioServerPlugInDriverRef d, AudioObjectID device,
                              const AudioServerPlugInClientInfo *client) {
     (void)client;
-    return d == DRIVER && device == OBJ_DEVICE ? noErr : kAudioHardwareBadObjectError;
+    return find_device(d, device) ? noErr : kAudioHardwareBadObjectError;
 }
 
 static ULONG AddRef(void *d) { return d == DRIVER ? atomic_fetch_add(&g.refs, 1) + 1 : 0; }
@@ -646,8 +773,8 @@ static AudioServerPlugInDriverInterface g_interface = {
     .EndIOOperation = BeginIOOperation,
 };
 
-__attribute__((visibility("default"))) void *SU1VolumeFactory(CFAllocatorRef allocator, CFUUIDRef type);
-void *SU1VolumeFactory(CFAllocatorRef allocator, CFUUIDRef type) {
+__attribute__((visibility("default"))) void *DACVolumeFactory(CFAllocatorRef allocator, CFUUIDRef type);
+void *DACVolumeFactory(CFAllocatorRef allocator, CFUUIDRef type) {
     (void)allocator;
     if (!CFEqual(type, kAudioServerPlugInTypeUUID)) return NULL;
     AddRef(DRIVER);

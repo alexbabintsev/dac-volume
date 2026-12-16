@@ -1,35 +1,49 @@
-# SU-1 Volume
+# DAC Volume
 
-System volume control for the SMSL SU-1 DAC on macOS.
+System volume control for USB DACs on macOS.
 
-The SU-1 has no volume control of its own, so macOS disables the volume keys and
-always sends it a full-level signal. This driver adds an output called **SU-1**
-with a normal macOS volume slider and mute, and plays it on the DAC.
+Many USB DACs have no volume control of their own. macOS then disables the
+volume keys and always sends a full-level signal. This driver adds a second
+output for each such DAC, named for example **SMSL USB AUDIO – Volume**, with
+a normal macOS volume slider and mute.
 
-- No window, no menu bar icon. The output appears and disappears with the DAC.
+- No window, no menu bar icon. Choose the output in the Sound menu as usual.
+- The output appears and disappears with the DAC.
 - About 2 ms of added latency, reported to macOS so that video stays in sync.
 - Runs on the DAC's own clock: no resampling. At 100% the samples are unchanged.
-- All SU-1 sample rates, 44.1 to 768 kHz.
-- Starts at half volume and remembers the last setting.
+- All sample rates of the DAC, up to 768 kHz.
+- A new DAC starts at half volume. Each DAC remembers its own setting, whatever
+  USB port it is plugged into.
 
 Requires an Apple silicon Mac with macOS 14 or later.
 
-> **Careful:** "SMSL USB AUDIO" stays in the list of outputs. It bypasses the
+> **Careful:** the original output of the DAC stays in the list. It bypasses the
 > volume control and plays at full level.
+
+## Which DACs
+
+USB devices with exactly one stereo output stream and no volume control that
+macOS could use. DACs that already work with the volume keys are left alone, and
+so are multichannel interfaces. Up to 8 DACs at a time; identical ones are
+numbered.
+
+Tested on real hardware with an SMSL SU-1. Other DACs are covered only by
+simulated tests so far.
 
 ## How it works
 
 ```
-apps -> Core Audio -> SU1Volume.driver -> shared memory -> su1-helper -> SU-1
+apps -> Core Audio -> DACVolume.driver -> shared memory -> dac-volume-helper -> DAC
                       (one memcpy)        (ring buffer)    (gain)
 ```
 
 Core Audio plug-ins may not talk to other audio devices, so a small launchd
-daemon, `su1-helper`, plays the audio. Both run as `_coreaudiod`.
+daemon, `dac-volume-helper`, finds the DACs and plays the audio. Both run as
+`_coreaudiod`. Every DAC has its own ring buffer.
 
 The ring buffer is addressed by the DAC's own frame numbers: frame N written by
 the plug-in is frame N played by the DAC. There is no queue that could drift.
-The plug-in must be ahead of the DAC by its safety offset:
+The plug-in must be ahead of the DAC by its safety offset. For the SU-1:
 
     2 x DAC buffer (32) + DAC safety offset (13) + margin (16) = 93 frames = 2.1 ms at 44.1 kHz
 
@@ -42,10 +56,10 @@ Only the Xcode command line tools are needed.
 
 | Command | |
 |---|---|
-| `make` | build `build/SU1Volume.driver` |
+| `make` | build `build/DACVolume.driver` |
 | `make test` | all tests, no hardware needed |
 | `make sanitize` | the same under ASan, UBSan and TSan |
 | `make coverage` | coverage report |
-| `make test-hw` | timing on a real SU-1, plays digital silence |
+| `make test-hw` | timing on the first suitable DAC, plays digital silence |
 | `make bench` | gain kernels: C, NEON and assembly |
 | `make pkg` | installer package and the matching Homebrew cask |

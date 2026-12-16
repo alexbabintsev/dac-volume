@@ -7,11 +7,13 @@
 static dispatch_queue_t sq;
 static xpc_connection_t listener, peer;
 static xpc_object_t last_hello;
-static _Atomic int hellos, invalid_left, infos;
+static _Atomic int hellos, invalid_left, lists;
 static _Atomic int run_on, run_off;
+static _Atomic char run_key, rate_key; // first letter of the key
+static _Atomic uint64_t run_slot;
 static _Atomic double rate;
-static su1_info got;
-static su1_shm *shm;
+static dv_list got;
+static dv_shm *shm;
 
 static void serve(void) {
     sq = dispatch_queue_create("server", NULL);
@@ -22,14 +24,20 @@ static void serve(void) {
       xpc_connection_set_event_handler(p, ^(xpc_object_t m) {
         if (xpc_get_type(m) != XPC_TYPE_DICTIONARY) return;
         switch (xpc_dictionary_get_uint64(m, "op")) {
-            case SU1_OP_HELLO:
+            case DV_OP_HELLO:
                 if (last_hello) xpc_release(last_hello);
                 last_hello = xpc_retain(m);
                 peer = xpc_retain(p);
                 hellos++;
                 break;
-            case SU1_OP_RUN: xpc_dictionary_get_bool(m, "run") ? run_on++ : run_off++; break;
-            case SU1_OP_RATE: rate = xpc_dictionary_get_double(m, "rate"); break;
+            case DV_OP_RUN:
+                run_key = *xpc_dictionary_get_string(m, "key");
+                run_slot = xpc_dictionary_get_uint64(m, "slot");
+                xpc_dictionary_get_bool(m, "run") ? run_on++ : run_off++;
+                break;
+            case DV_OP_RATE:
+                rate_key = *xpc_dictionary_get_string(m, "key");
+                rate = xpc_dictionary_get_double(m, "rate"); break;
         }
       });
       xpc_connection_resume(p);
@@ -40,7 +48,7 @@ static void serve(void) {
 static xpc_connection_t connect_test(dispatch_queue_t queue) {
     if (invalid_left > 0) { // helper not registered yet
         invalid_left--;
-        xpc_connection_t c = xpc_connection_create_mach_service("com.alexbabintsev.su1volume.does-not-exist", queue, 0);
+        xpc_connection_t c = xpc_connection_create_mach_service("com.alexbabintsev.dacvolume.does-not-exist", queue, 0);
         return c;
     }
     xpc_endpoint_t e = xpc_endpoint_create(listener);
@@ -50,64 +58,65 @@ static xpc_connection_t connect_test(dispatch_queue_t queue) {
     return c;
 }
 
-static void on_info(const su1_info *info) { got = *info, infos++; }
+static void on_list(const dv_list *list) { got = *list, lists++; }
 
-static void send(const su1_info *info) {
-    xpc_object_t m = su1_info_encode(info);
+static void send(const dv_list *list) {
+    xpc_object_t m = dv_list_encode(list);
     xpc_connection_send_message(peer, m);
     xpc_release(m);
 }
 
 int main(void) {
-    shm = mmap(NULL, sizeof *shm, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
-    su1_shm_init(shm);
+    shm = mmap(NULL, DV_MAX_DEVICES * sizeof *shm, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+    for (int i = 0; i < DV_MAX_DEVICES; i++) dv_shm_init(&shm[i]);
     serve();
 
     // The default target is the real mach service. Only create it, never talk to it.
     dispatch_queue_t q = dispatch_queue_create("q", NULL);
-    xpc_connection_t real = su1_link_connect(q);
+    xpc_connection_t real = dv_link_connect(q);
     CHECK(real);
     xpc_connection_set_event_handler(real, ^(xpc_object_t e) { (void)e; });
     xpc_connection_resume(real);
     xpc_connection_cancel(real);
 
     puts("  retries until the helper exists, then says hello with shared memory");
-    su1_link_connect = connect_test;
+    dv_link_connect = connect_test;
     invalid_left = 1;
-    su1_link *link = su1_link_open(shm, on_info);
+    dv_link *link = dv_link_open(shm, on_list);
     EVENTUALLY(invalid_left == 0);
     usleep(100000);
-    su1_link_run(link, true); // while disconnected: remembered, reported in hello
-    EVENTUALLY(hellos == 1);
-    CHECK(xpc_dictionary_get_bool(last_hello, "run"));
+    dv_link_run(link, 5, "E30", true); // while disconnected: remembered, sent after hello
+    EVENTUALLY(hellos == 1 && run_on == 1);
+    CHECK(run_key == 'E' && run_slot == 5);
     void *mem = NULL;
     size_t size = xpc_shmem_map(xpc_dictionary_get_value(last_hello, "shm"), &mem);
-    CHECK(su1_shm_valid(mem, size));
-    su1_gain_set(shm, 0.25f);
-    CHECK(su1_gain_get(mem) == 0.25f); // really the same memory
+    CHECK(size >= DV_MAX_DEVICES * sizeof(dv_shm));
+    dv_gain_set(&shm[7], 0.25f);
+    CHECK(dv_gain_get((dv_shm *)mem + 7) == 0.25f); // really the same memory
 
     puts("  forwards commands");
-    su1_link_run(link, false);
-    su1_link_run(link, true);
-    su1_link_set_rate(link, 96000);
+    dv_link_run(link, 5, "E30", false);
+    dv_link_run(link, 2, "SMSL", true);
+    dv_link_set_rate(link, "SMSL", 96000);
     EVENTUALLY(rate == 96000);
-    CHECK(run_off == 1 && run_on == 1);
+    CHECK(run_off == 1 && run_on == 2 && run_slot == 2 && rate_key == 'S');
 
-    puts("  delivers info, ignores junk");
-    su1_info info = {.present = true, .rate = 48000, .rate_count = 1, .rates = {48000}, .safety = 7};
-    su1_info broken = info;
-    broken.rate = 0;
+    puts("  delivers lists, ignores junk");
+    dv_list list = {.count = 1, .devices = {{.key = "SMSL", .name = "SMSL", .rate = 48000, .rate_count = 1, .rates = {48000}}}};
+    dv_list broken = list;
+    broken.devices[0].rate = 0;
     send(&broken);
     xpc_object_t junk = xpc_dictionary_create(NULL, NULL, 0);
     xpc_connection_send_message(peer, junk);
     xpc_release(junk);
-    send(&info);
-    EVENTUALLY(infos > 0);
-    CHECK(infos == 1 && su1_info_equal(&got, &info));
+    send(&list);
+    EVENTUALLY(lists > 0);
+    CHECK(lists == 1 && dv_list_equal(&got, &list));
 
     puts("  reconnects when the helper goes away");
     xpc_connection_cancel(peer);
-    EVENTUALLY(hellos == 2);
-    CHECK(xpc_dictionary_get_bool(last_hello, "run")); // playback resumes by itself
+    EVENTUALLY(hellos == 2 && run_on == 3);
+    usleep(50000);
+    CHECK(run_on == 3 && run_slot == 2); // what was playing resumes, and only that
     return 0;
 }

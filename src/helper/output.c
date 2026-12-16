@@ -3,52 +3,62 @@
 #include <Block.h>
 #include <CoreAudio/CoreAudio.h>
 #include <os/log.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "relay.h"
 
-#define MODEL_SUFFIX ":152A:85DD" // USB vendor:product of the SMSL SU-1
 #define RETRY_NS (NSEC_PER_SEC / 2)
+#define MAX_HAL_DEVICES 128
 
 #define GLOBAL kAudioObjectPropertyScopeGlobal
 #define OUTPUT kAudioObjectPropertyScopeOutput
 
+typedef struct {
+    AudioObjectID id; // kAudioObjectUnknown = free
+    AudioDeviceIOProcID proc;
+    dv_device dev;
+    dv_shm *shm; // where to play from, NULL = not wanted
+    bool running;
+    dv_relay relay;
+} output_t;
+
 static struct {
     dispatch_queue_t queue;
-    void (*on_change)(const su1_info *info);
+    void (*on_change)(const dv_list *list);
     void (*on_audio_reset)(void);
+    AudioObjectPropertyListenerBlock on_devices;
     AudioObjectPropertyListenerBlock on_property;
     AudioObjectPropertyListenerBlock on_reset;
-
-    AudioObjectID device; // kAudioObjectUnknown = not connected
-    AudioDeviceIOProcID proc;
-    su1_info info;
-    su1_shm *shm;
-    bool want_run;
-    bool running;
-    bool retry_scheduled;
-    su1_relay relay;
+    bool recheck_scheduled;
+    output_t outputs[DV_MAX_DEVICES];
+    bool listed;  // `list` is known
+    dv_list list; // as last reported
 } o;
 
 static const AudioObjectPropertyAddress kDeviceList = {kAudioHardwarePropertyDevices, GLOBAL, 0};
 static const AudioObjectPropertyAddress kServiceRestarted = {kAudioHardwarePropertyServiceRestarted, GLOBAL, 0};
 static const AudioObjectPropertyAddress kWatched[] = {
     {kAudioDevicePropertyNominalSampleRate, GLOBAL, 0},
-    {kAudioDevicePropertyDeviceIsAlive, GLOBAL, 0},
     {kAudioDevicePropertyLatency, OUTPUT, 0},
     {kAudioDevicePropertySafetyOffset, OUTPUT, 0},
 };
 #define WATCHED (sizeof kWatched / sizeof *kWatched)
+#define EACH_OUTPUT(p) (output_t *p = o.outputs; p < o.outputs + DV_MAX_DEVICES; p++)
 
 static void reconcile(void);
 
-uint32_t su1_buffer_frames(double rate) {
+static uint32_t rate_scale(double rate) {
     uint32_t scale = 1;
     while (scale < 16 && scale * 48000.0 < rate) scale *= 2; // 1 at 48k, 2 at 96k, ...
-    return SU1_BASE_FRAMES * scale;
+    return scale;
 }
 
-uint32_t su1_margin_frames(double rate) { return su1_buffer_frames(rate) / 2; }
+uint32_t dv_buffer_frames(double rate) { return DV_BASE_FRAMES * rate_scale(rate); }
+
+uint32_t dv_margin_frames(double rate) { return dv_buffer_frames(rate) / 2; }
+
+// ------------------------------------------------------------ asking Core Audio
 
 static bool get(AudioObjectID id, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope, UInt32 size,
                 void *out) {
@@ -57,155 +67,273 @@ static bool get(AudioObjectID id, AudioObjectPropertySelector sel, AudioObjectPr
     return AudioObjectGetPropertyData(id, &a, 0, NULL, &got, out) == noErr && got == size;
 }
 
-static bool is_su1(AudioObjectID id) {
-    UInt32 transport = 0;
-    CFStringRef model = NULL;
-    if (!get(id, kAudioDevicePropertyTransportType, GLOBAL, sizeof transport, &transport) ||
-        transport != kAudioDeviceTransportTypeUSB ||
-        !get(id, kAudioDevicePropertyModelUID, GLOBAL, sizeof model, &model) || !model)
-        return false;
-    bool match = CFStringHasSuffix(model, CFSTR(MODEL_SUFFIX));
-    CFRelease(model);
-    return match;
+// Returns the number of items, 0 on failure.
+static UInt32 get_list(AudioObjectID id, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope, UInt32 item,
+                       UInt32 max, void *out) {
+    AudioObjectPropertyAddress a = {sel, scope, 0};
+    UInt32 size = item * max;
+    return AudioObjectGetPropertyData(id, &a, 0, NULL, &size, out) == noErr ? size / item : 0;
 }
 
-static AudioObjectID find_device(void) {
-    AudioObjectID ids[128];
-    UInt32 size = sizeof ids;
-    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &kDeviceList, 0, NULL, &size, ids)) return 0;
-    for (UInt32 i = 0; i < size / sizeof *ids; i++)
-        if (is_su1(ids[i])) return ids[i];
-    return kAudioObjectUnknown;
+// Copies a string property, cut to whole characters and without outer spaces.
+static bool get_text(AudioObjectID id, AudioObjectPropertySelector sel, char out[DV_TEXT]) {
+    CFStringRef value = NULL;
+    if (!get(id, sel, GLOBAL, sizeof value, &value) || !value) return false;
+    CFMutableStringRef text = CFStringCreateMutableCopy(NULL, 0, value);
+    CFRelease(value);
+    CFStringTrimWhitespace(text);
+    CFIndex used = 0;
+    CFStringGetBytes(text, CFRangeMake(0, CFStringGetLength(text)), kCFStringEncodingUTF8, '?', false, (UInt8 *)out,
+                     DV_TEXT - 1, &used);
+    out[used] = 0;
+    CFRelease(text);
+    return used > 0;
 }
+
+static bool has_volume(AudioObjectID id) {
+    for (AudioObjectPropertyElement element = 0; element <= DV_CHANNELS; element++) {
+        const AudioObjectPropertyAddress a = {kAudioDevicePropertyVolumeScalar, OUTPUT, element};
+        Boolean settable = false;
+        if (AudioObjectHasProperty(id, &a) && AudioObjectIsPropertySettable(id, &a, &settable) == noErr && settable)
+            return true;
+    }
+    return false;
+}
+
+static bool has_rate(const dv_device *dev, double rate) {
+    for (uint32_t i = 0; i < dev->rate_count; i++)
+        if (dev->rates[i] == rate) return true;
+    return false;
+}
+
+static void add_rate(dv_device *dev, double rate) {
+    if (dev->rate_count < DV_MAX_RATES && !has_rate(dev, rate)) dev->rates[dev->rate_count++] = rate;
+}
+
+static void read_rates(AudioObjectID id, dv_device *dev) {
+    static const double standard[] = {44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000};
+    AudioValueRange ranges[64];
+    UInt32 count = get_list(id, kAudioDevicePropertyAvailableNominalSampleRates, GLOBAL, sizeof *ranges, 64, ranges);
+    for (UInt32 i = 0; i < count; i++) {
+        if (ranges[i].mMinimum == ranges[i].mMaximum) add_rate(dev, ranges[i].mMaximum);
+        else // a continuous range
+            for (size_t k = 0; k < sizeof standard / sizeof *standard; k++)
+                if (standard[k] >= ranges[i].mMinimum && standard[k] <= ranges[i].mMaximum) add_rate(dev, standard[k]);
+    }
+    // The current rate must be on the list, whatever the device claims.
+    if (dev->rate_count == DV_MAX_RATES && !has_rate(dev, dev->rate)) dev->rate_count--;
+    add_rate(dev, dev->rate);
+}
+
+// Asks for our buffer size and returns what the device settled on.
+static UInt32 negotiate_buffer(AudioObjectID id, double rate) {
+    UInt32 frames = dv_buffer_frames(rate);
+    AudioValueRange range;
+    if (get(id, kAudioDevicePropertyBufferFrameSizeRange, OUTPUT, sizeof range, &range)) {
+        if (frames < range.mMinimum) frames = (UInt32)range.mMinimum;
+        if (frames > range.mMaximum) frames = (UInt32)range.mMaximum;
+    }
+    const AudioObjectPropertyAddress a = {kAudioDevicePropertyBufferFrameSize, OUTPUT, 0};
+    AudioObjectSetPropertyData(id, &a, 0, NULL, sizeof frames, &frames);
+    return get(id, kAudioDevicePropertyBufferFrameSize, OUTPUT, sizeof frames, &frames) ? frames : 0;
+}
+
+// Fills in everything but the key. Fails unless the device plays plain stereo.
+static bool read_device(AudioObjectID id, dv_device *dev) {
+    AudioStreamID streams[2];
+    AudioStreamBasicDescription f;
+    if (get_list(id, kAudioDevicePropertyStreams, OUTPUT, sizeof *streams, 2, streams) != 1 ||
+        !get(streams[0], kAudioStreamPropertyVirtualFormat, GLOBAL, sizeof f, &f) ||
+        f.mFormatID != kAudioFormatLinearPCM || !(f.mFormatFlags & kAudioFormatFlagIsFloat) ||
+        f.mChannelsPerFrame != DV_CHANNELS || f.mBytesPerFrame != DV_CHANNELS * sizeof(float))
+        return false;
+
+    if (!get_text(id, kAudioObjectPropertyName, dev->name) ||
+        !get(id, kAudioDevicePropertyNominalSampleRate, GLOBAL, sizeof dev->rate, &dev->rate) || !(dev->rate > 0))
+        return false;
+    dev->rate_count = 0;
+    read_rates(id, dev);
+
+    const UInt32 buffer = negotiate_buffer(id, dev->rate);
+    if (!buffer) return false;
+    UInt32 latency = 0, stream_latency = 0, safety = 0;
+    get(id, kAudioDevicePropertyLatency, OUTPUT, sizeof latency, &latency);
+    get(id, kAudioDevicePropertySafetyOffset, OUTPUT, sizeof safety, &safety);
+    get(streams[0], kAudioStreamPropertyLatency, GLOBAL, sizeof stream_latency, &stream_latency);
+    dev->latency = latency + stream_latency;
+    // The DAC fetches a block one buffer plus its own safety offset ahead. A frame
+    // at the end of that block is fetched yet another buffer before it is due.
+    dev->safety = 2 * buffer + safety + dv_margin_frames(dev->rate);
+    return true;
+}
+
+// --------------------------------------------------------------------- playback
 
 static OSStatus io_proc(AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *in,
                         const AudioTimeStamp *in_time, AudioBufferList *out, const AudioTimeStamp *out_time,
                         void *ctx) {
     (void)device, (void)in, (void)in_time;
     AudioBuffer *buffer = &out->mBuffers[0];
-    su1_relay_render(ctx, now, out_time, buffer->mData, buffer->mDataByteSize / (SU1_CHANNELS * sizeof(float)));
+    dv_relay_render(ctx, now, out_time, buffer->mData, buffer->mDataByteSize / (DV_CHANNELS * sizeof(float)));
     return noErr;
 }
 
-// Reads everything the plug-in needs to know. Also sets our DAC buffer size.
-static bool read_info(AudioObjectID id, su1_info *info) {
-    *info = (su1_info){.present = true};
-    AudioStreamID streams[4];
-    UInt32 size = sizeof streams;
-    const AudioObjectPropertyAddress list = {kAudioDevicePropertyStreams, OUTPUT, 0};
-    if (AudioObjectGetPropertyData(id, &list, 0, NULL, &size, streams) || size != sizeof *streams) return false;
-
-    AudioStreamBasicDescription f;
-    if (!get(streams[0], kAudioStreamPropertyVirtualFormat, GLOBAL, sizeof f, &f) || f.mFormatID != kAudioFormatLinearPCM ||
-        !(f.mFormatFlags & kAudioFormatFlagIsFloat) || f.mChannelsPerFrame != SU1_CHANNELS ||
-        f.mBytesPerFrame != SU1_CHANNELS * sizeof(float))
-        return false;
-
-    AudioValueRange ranges[64];
-    size = sizeof ranges;
-    const AudioObjectPropertyAddress rates = {kAudioDevicePropertyAvailableNominalSampleRates, GLOBAL, 0};
-    if (AudioObjectGetPropertyData(id, &rates, 0, NULL, &size, ranges)) return false;
-    for (UInt32 i = 0; i < size / sizeof *ranges && info->rate_count < SU1_MAX_RATES; i++)
-        info->rates[info->rate_count++] = ranges[i].mMaximum;
-
-    Float64 rate = 0;
-    if (!get(id, kAudioDevicePropertyNominalSampleRate, GLOBAL, sizeof rate, &rate) || rate <= 0 || !info->rate_count)
-        return false;
-    info->rate = rate;
-
-    UInt32 buffer = su1_buffer_frames(rate), latency = 0, stream_latency = 0, safety = 0;
-    const AudioObjectPropertyAddress size_address = {kAudioDevicePropertyBufferFrameSize, OUTPUT, 0};
-    AudioObjectSetPropertyData(id, &size_address, 0, NULL, sizeof buffer, &buffer);
-    if (!get(id, kAudioDevicePropertyBufferFrameSize, OUTPUT, sizeof buffer, &buffer)) return false; // what we got
-    get(id, kAudioDevicePropertyLatency, OUTPUT, sizeof latency, &latency);
-    get(id, kAudioDevicePropertySafetyOffset, OUTPUT, sizeof safety, &safety);
-    get(streams[0], kAudioStreamPropertyLatency, GLOBAL, sizeof stream_latency, &stream_latency);
-    info->latency = latency + stream_latency;
-    // The DAC fetches a block one buffer plus its own safety offset ahead. A frame
-    // at the end of that block is fetched yet another buffer before it is due.
-    info->safety = 2 * buffer + safety + su1_margin_frames(rate);
-    return true;
+static void stop(output_t *p) {
+    if (!p->running) return;
+    AudioDeviceStop(p->id, p->proc);
+    dv_relay_end(&p->relay);
+    p->running = false;
 }
 
-static void stop(void) {
-    if (!o.running) return;
-    AudioDeviceStop(o.device, o.proc);
-    su1_relay_end(&o.relay);
-    o.running = false;
-}
-
-static void start(void) {
-    su1_relay_begin(&o.relay, o.shm, o.info.rate);
-    OSStatus err = AudioDeviceStart(o.device, o.proc);
+static void start(output_t *p) {
+    dv_relay_begin(&p->relay, p->shm, p->dev.rate);
+    OSStatus err = AudioDeviceStart(p->id, p->proc);
     if (err) {
-        os_log_error(OS_LOG_DEFAULT, "su1: cannot start the DAC: %d", (int)err);
-        su1_relay_end(&o.relay);
+        os_log_error(OS_LOG_DEFAULT, "dac-volume: cannot start the DAC: %d", (int)err);
+        dv_relay_end(&p->relay);
         return;
     }
-    o.running = true;
+    p->running = true;
 }
 
-static void close_device(void) {
-    stop();
+// -------------------------------------------------------------------- discovery
+
+static output_t *find_output(AudioObjectID id) {
+    for EACH_OUTPUT(p) if (p->id == id) return p;
+    return NULL;
+}
+
+static output_t *find_key(const char *key) {
+    for EACH_OUTPUT(p) if (p->id && !strcmp(p->dev.key, key)) return p;
+    return NULL;
+}
+
+// The key is the model, so that settings survive a change of USB port. A second
+// DAC of the same model gets a number.
+static void name_device(dv_device *dev, const char *model) {
+    char name[DV_TEXT];
+    strlcpy(name, dev->name, sizeof name);
+    strlcpy(dev->key, model, DV_TEXT);
+    for (int n = 2; find_key(dev->key); n++) {
+        snprintf(dev->key, DV_TEXT, "%.*s#%d", DV_TEXT - 8, model, n);
+        snprintf(dev->name, DV_TEXT, "%.*s %d", DV_TEXT - 8, name, n);
+    }
+}
+
+static void close_device(output_t *p) {
+    stop(p);
     for (size_t i = 0; i < WATCHED; i++)
-        AudioObjectRemovePropertyListenerBlock(o.device, &kWatched[i], o.queue, o.on_property);
-    AudioDeviceDestroyIOProcID(o.device, o.proc);
-    o.device = kAudioObjectUnknown;
-    o.proc = NULL;
+        AudioObjectRemovePropertyListenerBlock(p->id, &kWatched[i], o.queue, o.on_property);
+    AudioDeviceDestroyIOProcID(p->id, p->proc);
+    p->id = kAudioObjectUnknown;
+    p->shm = NULL; // the virtual device goes away too; the host starts anew
 }
 
-static bool open_device(AudioObjectID id) {
-    if (AudioDeviceCreateIOProcID(id, io_proc, &o.relay, &o.proc)) return false;
-    o.device = id;
+static void open_device(AudioObjectID id) {
+    dv_device dev;
+    char model[DV_TEXT];
+    output_t *p = find_output(kAudioObjectUnknown);
+    if (!p || has_volume(id) || !read_device(id, &dev)) return;
+    if (!get_text(id, kAudioDevicePropertyModelUID, model) && !get_text(id, kAudioDevicePropertyDeviceUID, model)) return;
+    if (AudioDeviceCreateIOProcID(id, io_proc, &p->relay, &p->proc)) return;
+    name_device(&dev, model);
+    p->dev = dev;
+    p->id = id;
     for (size_t i = 0; i < WATCHED; i++) AudioObjectAddPropertyListenerBlock(id, &kWatched[i], o.queue, o.on_property);
-    return true;
 }
 
-static void schedule_retry(void) {
-    if (o.retry_scheduled) return;
-    o.retry_scheduled = true;
+static bool is_usb(AudioObjectID id) {
+    UInt32 transport = 0;
+    return get(id, kAudioDevicePropertyTransportType, GLOBAL, sizeof transport, &transport) &&
+           transport == kAudioDeviceTransportTypeUSB;
+}
+
+// Opens new devices in the order of their UIDs, so that numbering does not
+// depend on which one Core Audio happened to list first.
+static void open_new_devices(const AudioObjectID *ids, UInt32 count) {
+    struct { AudioObjectID id; char uid[DV_TEXT]; } found[MAX_HAL_DEVICES], *next;
+    UInt32 n = 0;
+    for (UInt32 i = 0; i < count; i++) {
+        if (find_output(ids[i]) || !is_usb(ids[i])) continue;
+        if (!get_text(ids[i], kAudioDevicePropertyDeviceUID, found[n].uid)) continue;
+        found[n++].id = ids[i];
+    }
+    for (; n; *next = found[--n]) {
+        next = found;
+        for (UInt32 i = 1; i < n; i++)
+            if (strcmp(found[i].uid, next->uid) < 0) next = &found[i];
+        open_device(next->id);
+    }
+}
+
+static bool contains(const AudioObjectID *ids, UInt32 count, AudioObjectID id) {
+    for (UInt32 i = 0; i < count; i++)
+        if (ids[i] == id) return true;
+    return false;
+}
+
+static void schedule_recheck(void) {
+    if (o.recheck_scheduled) return;
+    o.recheck_scheduled = true;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, RETRY_NS), o.queue, ^{
-      o.retry_scheduled = false;
+      o.recheck_scheduled = false;
       reconcile();
     });
+}
+
+// Re-reads one open device and starts or stops it as needed.
+static void update(output_t *p) {
+    dv_device dev = p->dev;
+    if (!read_device(p->id, &dev)) {
+        schedule_recheck(); // half-configured: keep what we had and look again shortly
+    } else {
+        strlcpy(dev.name, p->dev.name, DV_TEXT); // may carry a number
+        if (dev.rate != p->dev.rate) stop(p);    // the relay must restart at the new rate
+        p->dev = dev;
+    }
+    if (p->running && !p->shm) stop(p);
+    if (!p->running && p->shm) start(p);
+    if (!p->running && p->shm) schedule_recheck(); // e.g. another app holds the DAC exclusively
 }
 
 // Brings everything in line with the current state of the hardware and of the
 // plug-in's wishes. Idempotent, so every event simply calls it.
 static void reconcile(void) {
     dispatch_assert_queue(o.queue); // the only synchronisation there is
-    bool retry = false;
-    AudioObjectID found = find_device();
-    if (o.device && o.device != found) {
-        close_device();
-        o.want_run = false; // the virtual device goes away too; the host starts anew
+    AudioObjectID ids[MAX_HAL_DEVICES];
+    UInt32 count = get_list(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, GLOBAL, sizeof *ids,
+                            MAX_HAL_DEVICES, ids);
+    if (!count) { // never true of a healthy system: do not take it for "all unplugged"
+        schedule_recheck();
+        return;
     }
-    if (found && !o.device && !open_device(found)) retry = true;
 
-    su1_info info = {0};
-    if (o.device && !read_info(o.device, &info)) {
-        info = o.info; // half-configured: keep what we had and look again shortly
-        retry = true;
+    for EACH_OUTPUT(p) if (p->id && (!contains(ids, count, p->id) || has_volume(p->id))) close_device(p);
+    open_new_devices(ids, count);
+
+    dv_list list = {0};
+    for EACH_OUTPUT(p) {
+        if (!p->id) continue;
+        update(p);
+        list.devices[list.count++] = p->dev;
     }
-    if (info.rate != o.info.rate) stop(); // the relay must restart at the new rate
-    const bool changed = !su1_info_equal(&info, &o.info);
-    o.info = info;
-
-    const bool should_run = o.device && info.present && o.want_run && o.shm;
-    if (o.running && !should_run) stop();
-    if (!o.running && should_run) start();
-    if (should_run && !o.running) retry = true; // e.g. another app holds the DAC exclusively
-
-    if (retry) schedule_retry();
-    if (changed) o.on_change(&o.info);
+    if (o.listed && dv_list_equal(&list, &o.list)) return;
+    o.listed = true;
+    o.list = list;
+    o.on_change(&o.list);
 }
 
-void su1_output_init(dispatch_queue_t queue, void (*on_change)(const su1_info *), void (*on_audio_reset)(void)) {
+void dv_output_init(dispatch_queue_t queue, void (*on_change)(const dv_list *), void (*on_audio_reset)(void)) {
     memset(&o, 0, sizeof o);
-    su1_relay_init(&o.relay);
+    for EACH_OUTPUT(p) dv_relay_init(&p->relay);
     o.queue = queue;
     o.on_change = on_change;
     o.on_audio_reset = on_audio_reset;
+    o.on_devices = Block_copy(^(UInt32 n, const AudioObjectPropertyAddress *a) {
+      (void)n, (void)a;
+      reconcile();
+      schedule_recheck(); // a device may be listed before it is fully set up
+    });
     o.on_property = Block_copy(^(UInt32 n, const AudioObjectPropertyAddress *a) {
       (void)n, (void)a;
       reconcile();
@@ -214,40 +342,46 @@ void su1_output_init(dispatch_queue_t queue, void (*on_change)(const su1_info *)
       (void)n, (void)a;
       o.on_audio_reset();
     });
-    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDeviceList, queue, o.on_property);
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDeviceList, queue, o.on_devices);
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kServiceRestarted, queue, o.on_reset);
     reconcile();
+    schedule_recheck();
 }
 
-void su1_output_info(su1_info *out) { *out = o.info; }
+bool dv_output_list(dv_list *out) {
+    *out = o.list;
+    return o.listed;
+}
 
-void su1_output_attach(su1_shm *shm, bool run) {
-    stop();
-    o.shm = shm;
-    o.want_run = run && shm;
+void dv_output_run(const char *key, dv_shm *shm) {
+    output_t *p = find_key(key);
+    if (!p) return;
+    if (p->shm != shm) stop(p);
+    p->shm = shm;
     reconcile();
 }
 
-void su1_output_run(bool run) {
-    o.want_run = run;
-    reconcile();
+void dv_output_stop_all(void) {
+    for EACH_OUTPUT(p) {
+        stop(p);
+        p->shm = NULL;
+    }
 }
 
-void su1_output_set_rate(double rate) {
-    if (!o.device) return;
-    bool known = false;
-    for (uint32_t i = 0; i < o.info.rate_count; i++) known |= o.info.rates[i] == rate;
-    if (!known) return;
+void dv_output_set_rate(const char *key, double rate) {
+    const output_t *p = find_key(key);
+    if (!p || !has_rate(&p->dev, rate)) return;
     const AudioObjectPropertyAddress a = {kAudioDevicePropertyNominalSampleRate, GLOBAL, 0};
-    OSStatus err = AudioObjectSetPropertyData(o.device, &a, 0, NULL, sizeof rate, &rate);
-    if (err) os_log_error(OS_LOG_DEFAULT, "su1: cannot set %.0f Hz: %d", rate, (int)err);
+    OSStatus err = AudioObjectSetPropertyData(p->id, &a, 0, NULL, sizeof rate, &rate);
+    if (err) os_log_error(OS_LOG_DEFAULT, "dac-volume: cannot set %.0f Hz: %d", rate, (int)err);
     // The DAC confirms through a property notification, which calls reconcile().
 }
 
-void su1_output_shutdown(void) {
-    if (o.device) close_device();
-    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDeviceList, o.queue, o.on_property);
+void dv_output_shutdown(void) {
+    for EACH_OUTPUT(p) if (p->id) close_device(p);
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDeviceList, o.queue, o.on_devices);
     AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kServiceRestarted, o.queue, o.on_reset);
+    Block_release(o.on_devices);
     Block_release(o.on_property);
     Block_release(o.on_reset);
 }

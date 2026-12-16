@@ -3,7 +3,7 @@
 <plist version="1.0">
 <array>
 	<dict>
-		<key>RootRelativeBundlePath</key><string>Library/Audio/Plug-Ins/HAL/SU1Volume.driver</string>
+		<key>RootRelativeBundlePath</key><string>Library/Audio/Plug-Ins/HAL/DACVolume.driver</string>
 		<key>BundleIsRelocatable</key><false/>
 		<key>BundleIsVersionChecked</key><false/>
 		<key>BundleHasStrictIdentifier</key><true/>

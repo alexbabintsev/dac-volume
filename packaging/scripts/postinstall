@@ -1,11 +1,11 @@
 #!/bin/sh
 # Start the helper, then restart Core Audio so that it loads the plug-in.
-plist=/Library/LaunchDaemons/com.alexbabintsev.su1volume.helper.plist
+plist=/Library/LaunchDaemons/com.alexbabintsev.dacvolume.helper.plist
 # bootout is asynchronous, so an upgrade may need a moment.
 for _ in 1 2 3 4 5; do
     /bin/launchctl bootstrap system "$plist" 2>/dev/null && break
     sleep 1
 done
-/bin/launchctl print system/com.alexbabintsev.su1volume.helper >/dev/null || exit 1
+/bin/launchctl print system/com.alexbabintsev.dacvolume.helper >/dev/null || exit 1
 /usr/bin/killall coreaudiod
 exit 0

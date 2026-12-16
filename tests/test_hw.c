@@ -1,4 +1,4 @@
-// Real SU-1, real Core Audio clock, digital silence only: the volume is pinned
+// A real DAC, the real Core Audio clock, digital silence only: the volume is pinned
 // to zero, while the ring still carries data so that late blocks are counted.
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
@@ -49,20 +49,27 @@ int main(int argc, char **argv) {
 
     dispatch_queue_t q = dispatch_queue_create("helper", NULL);
     listener = xpc_connection_create(NULL, q);
-    dispatch_sync(q, ^{ su1_server_start(listener, q, on_reset); });
-    su1_link_connect = connect_helper;
+    dispatch_sync(q, ^{ dv_server_start(listener, q, on_reset); });
+    dv_link_connect = connect_helper;
 
-    const void *key = CFSTR("mute"), *value = kCFBooleanTrue; // the plug-in wakes up muted
-    host_storage = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    __block dv_list list;
+    dispatch_sync(q, ^{ dv_output_list(&list); });
+    if (!list.count) { puts("no suitable USB DAC connected"); return 2; }
+    for (uint32_t i = 0; i < list.count; i++)
+        printf("  %s [%s], %u rates\n", list.devices[i].name, list.devices[i].key, list.devices[i].rate_count);
+    // The first DAC wakes up muted.
+    const void *mute = CFSTR("mute"), *yes = kCFBooleanTrue;
+    const void *key = CFStringCreateWithCString(NULL, list.devices[0].key, kCFStringEncodingUTF8);
+    const void *state = CFDictionaryCreate(NULL, &mute, &yes, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    host_storage = CFDictionaryCreate(NULL, &key, &state, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     host_load();
-    CHECK(host_u32(5, kAudioBooleanControlPropertyValue, OUT) == 1);
     for (int i = 0; i < 2000 && !host_device_count(); i++) usleep(1000);
-    if (!host_device_count()) { puts("no SU-1 connected"); return 2; }
-    CHECK(su1_gain_get(g.shm) == 0);
+    CHECK(host_device_count() > 0 && host_u32(5, kAudioBooleanControlPropertyValue, OUT) == 1);
+    CHECK(dv_gain_get(g.slots[0].shm) == 0);
 
     const double rate = host_f64(2, kAudioDevicePropertyNominalSampleRate);
     const uint32_t safety = host_u32(2, kAudioDevicePropertySafetyOffset, OUT);
-    printf("  %.0f Hz, DAC buffer %u, safety offset %u frames = %.2f ms, host buffer %u\n", rate, su1_buffer_frames(rate),
+    printf("  %.0f Hz, DAC buffer %u, safety offset %u frames = %.2f ms, host buffer %u\n", rate, dv_buffer_frames(rate),
            safety, safety / rate * 1000, frames);
 
     uint64_t t0 = mach_absolute_time();
@@ -89,13 +96,13 @@ int main(int argc, char **argv) {
         v += frames;
     }
     cpu = cpu_seconds() - cpu;
-    uint64_t missed = atomic_load(&g.shm->s_missed_frames), cycles = atomic_load(&g.shm->s_cycles);
+    uint64_t missed = atomic_load(&g.slots[0].shm->s_missed_frames), cycles = atomic_load(&g.slots[0].shm->s_cycles);
     (*D)->StopIO(D, 2, 1);
     usleep(100000);
     printf("  measured rate %.3f Hz, %llu DAC cycles, %llu late frames, timeline restarts %llu, CPU %.2f%%\n", ticks / tpf,
            cycles, missed, seed - seed0, cpu / seconds * 100);
     free(block);
-    dispatch_sync(q, ^{ su1_output_shutdown(); });
+    dispatch_sync(q, ^{ dv_output_shutdown(); });
     CHECK(seed == seed0);
     return missed ? 1 : 0;
 }
