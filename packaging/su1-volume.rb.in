@@ -1,0 +1,30 @@
+# typed: false
+# frozen_string_literal: true
+
+cask "su1-volume" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/alexbabintsev/su-1/releases/download/v#{version}/su1-volume-#{version}.pkg"
+  name "SU-1 Volume"
+  desc "System volume control for the SMSL SU-1 DAC"
+  homepage "https://github.com/alexbabintsev/su-1"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  pkg "su1-volume-#{version}.pkg"
+
+  uninstall_postflight_steps do
+    run "/usr/bin/killall", args: ["coreaudiod"], sudo: true, must_succeed: false
+  end
+
+  uninstall launchctl: "com.alexbabintsev.su1volume.helper",
+            pkgutil:   "com.alexbabintsev.su1volume"
+
+  caveats <<~EOS
+    Choose "SU-1" as the sound output.
+    "SMSL USB AUDIO" is still listed: it bypasses the volume control and
+    plays at full level.
+  EOS
+end

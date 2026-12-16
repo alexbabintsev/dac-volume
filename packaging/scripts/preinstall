@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stop the previous version, if any.
+/bin/launchctl bootout system/com.alexbabintsev.su1volume.helper 2>/dev/null
+exit 0

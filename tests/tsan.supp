@@ -1,0 +1,5 @@
+# libxpc delivers events on our serial queue, but it is not instrumented, so
+# ThreadSanitizer cannot see that ordering. These entry points verify it
+# themselves with dispatch_assert_queue(), which would crash the tests.
+race:^on_message$
+race:^on_event$
