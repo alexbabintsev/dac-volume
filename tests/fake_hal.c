@@ -11,6 +11,7 @@
 fake_dac dacs[DACS];
 _Atomic bool hal_fail_list;
 _Atomic int hal_listeners;
+_Atomic int hal_virtual_queries;
 static AudioObjectID next_id = 100;
 
 #define LISTENERS 64
@@ -24,6 +25,7 @@ static struct {
 void hal_reset(void) {
     static const double rates[] = {768000, 705600, 384000, 352800, 192000, 176400, 96000, 88200, 48000, 44100};
     hal_fail_list = false;
+    hal_virtual_queries = 0;
     for (int i = 0; i < DACS; i++) {
         dacs[i] = (fake_dac){
             .id = next_id++, .name = "SMSL USB AUDIO ", .model = "SMSL USB AUDIO:152A:85DD",
@@ -70,6 +72,7 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
     }
     if (id == OTHER_VIRT) {
         CHECK(a->mSelector == kAudioDevicePropertyTransportType);
+        hal_virtual_queries++;
         GIVE(UInt32, kAudioDeviceTransportTypeVirtual);
     }
     if (id == OTHER_USB) {

@@ -32,6 +32,7 @@ extern fake_dac dacs[DACS]; // [0] looks like an SMSL SU-1
 #define dac dacs[0]
 extern _Atomic bool hal_fail_list;
 extern _Atomic int hal_listeners;
+extern _Atomic int hal_virtual_queries; // questions about our own virtual device
 
 void hal_reset(void);
 void hal_notify(AudioObjectID id, AudioObjectPropertySelector sel); // runs listeners on their queue, waits

@@ -31,6 +31,8 @@ static struct {
     AudioObjectPropertyListenerBlock on_property;
     AudioObjectPropertyListenerBlock on_reset;
     bool recheck_scheduled;
+    AudioObjectID ignored[MAX_HAL_DEVICES]; // known not to be USB
+    UInt32 ignored_count;
     output_t outputs[DV_MAX_DEVICES];
     bool listed;  // `list` is known
     dv_list list; // as last reported
@@ -242,10 +244,29 @@ static void open_device(AudioObjectID id) {
     for (size_t i = 0; i < WATCHED; i++) AudioObjectAddPropertyListenerBlock(id, &kWatched[i], o.queue, o.on_property);
 }
 
-static bool is_usb(AudioObjectID id) {
+static bool contains(const AudioObjectID *ids, UInt32 count, AudioObjectID id) {
+    for (UInt32 i = 0; i < count; i++)
+        if (ids[i] == id) return true;
+    return false;
+}
+
+// Asks every device for its type only once. Our own virtual outputs are among
+// them, and Core Audio does not answer for a device that is just starting: it
+// waits for the plug-in, which waits for us to start the DAC.
+static bool may_be_usb(AudioObjectID id) {
+    if (contains(o.ignored, o.ignored_count, id)) return false;
     UInt32 transport = 0;
-    return get(id, kAudioDevicePropertyTransportType, GLOBAL, sizeof transport, &transport) &&
-           transport == kAudioDeviceTransportTypeUSB;
+    if (!get(id, kAudioDevicePropertyTransportType, GLOBAL, sizeof transport, &transport)) return false; // ask again
+    if (transport == kAudioDeviceTransportTypeUSB) return true;
+    o.ignored[o.ignored_count++] = id; // fits: forget_ignored() keeps only listed devices
+    return false;
+}
+
+static void forget_ignored(const AudioObjectID *ids, UInt32 count) {
+    UInt32 kept = 0;
+    for (UInt32 i = 0; i < o.ignored_count; i++)
+        if (contains(ids, count, o.ignored[i])) o.ignored[kept++] = o.ignored[i];
+    o.ignored_count = kept;
 }
 
 // Opens new devices in the order of their UIDs, so that numbering does not
@@ -254,7 +275,7 @@ static void open_new_devices(const AudioObjectID *ids, UInt32 count) {
     struct { AudioObjectID id; char uid[DV_TEXT]; } found[MAX_HAL_DEVICES], *next;
     UInt32 n = 0;
     for (UInt32 i = 0; i < count; i++) {
-        if (find_output(ids[i]) || !is_usb(ids[i])) continue;
+        if (find_output(ids[i]) || !may_be_usb(ids[i])) continue;
         if (!get_text(ids[i], kAudioDevicePropertyDeviceUID, found[n].uid)) continue;
         found[n++].id = ids[i];
     }
@@ -264,12 +285,6 @@ static void open_new_devices(const AudioObjectID *ids, UInt32 count) {
             if (strcmp(found[i].uid, next->uid) < 0) next = &found[i];
         open_device(next->id);
     }
-}
-
-static bool contains(const AudioObjectID *ids, UInt32 count, AudioObjectID id) {
-    for (UInt32 i = 0; i < count; i++)
-        if (ids[i] == id) return true;
-    return false;
 }
 
 static void schedule_recheck(void) {
@@ -309,6 +324,7 @@ static void reconcile(void) {
     }
 
     for EACH_OUTPUT(p) if (p->id && (!contains(ids, count, p->id) || has_volume(p->id))) close_device(p);
+    forget_ignored(ids, count);
     open_new_devices(ids, count);
 
     dv_list list = {0};

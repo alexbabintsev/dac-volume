@@ -5,8 +5,8 @@
 #include "test.h"
 
 static dispatch_queue_t sq;
-static xpc_connection_t listener, peer;
-static xpc_object_t last_hello;
+static xpc_connection_t _Atomic listener, peer;
+static xpc_object_t _Atomic last_hello;
 static _Atomic int hellos, invalid_left, lists;
 static _Atomic int run_on, run_off;
 static _Atomic char run_key, rate_key; // first letter of the key

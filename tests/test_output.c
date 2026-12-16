@@ -206,6 +206,23 @@ static void unknown_is_not_empty(void) {
     end();
 }
 
+// Core Audio blocks questions about a virtual device while it starts. Asking one
+// then delayed every start by a second.
+static void starting_never_asks_virtual_devices(void) {
+    begin(true);
+    CHECK(hal_virtual_queries == 1);
+    ON_QUEUE(dv_output_run(KEY, shm));
+    ON_QUEUE(dv_output_run(KEY, NULL));
+    hal_notify(dac.id, kAudioDevicePropertyLatency);
+    dacs[1].transport = kAudioDeviceTransportTypeHDMI; // remembered, then forgotten
+    hal_plug(1);
+    hal_unplug(1);
+    dacs[1].transport = kAudioDeviceTransportTypeUSB; // the ID now belongs to something else
+    hal_plug(1);
+    CHECK(last.count == 2 && hal_virtual_queries == 1);
+    end();
+}
+
 static void leaves_volume_controls_alone(void) {
     for (int element = 0; element <= 2; element++) {
         hal_reset();
@@ -307,6 +324,7 @@ int main(void) {
     RUN(more_dacs_than_slots);
     RUN(keeps_trying);
     RUN(unknown_is_not_empty);
+    RUN(starting_never_asks_virtual_devices);
     RUN(leaves_volume_controls_alone);
     RUN(unusual_devices);
     RUN(audio_server_restart);
