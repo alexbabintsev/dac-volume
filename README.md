@@ -82,3 +82,7 @@ Only the Xcode command line tools are needed.
 | `make test-hw` | timing on the first suitable DAC, plays digital silence |
 | `make bench` | gain kernels: C, NEON and assembly |
 | `make pkg` | installer package and the matching Homebrew cask |
+
+## License
+
+[MIT](LICENSE)
