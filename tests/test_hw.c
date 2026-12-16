@@ -72,9 +72,16 @@ int main(int argc, char **argv) {
     printf("  %.0f Hz, DAC buffer %u, safety offset %u frames = %.2f ms, host buffer %u\n", rate, dv_buffer_frames(rate),
            safety, safety / rate * 1000, frames);
 
-    uint64_t t0 = mach_absolute_time();
-    CHECK((*D)->StartIO(D, 2, 1) == noErr);
-    printf("  DAC clock ready after %.1f ms\n", (double)(mach_absolute_time() - t0) / ticks * 1000);
+    for (int i = 0; i < 5; i++) { // pauses: the stream goes on, so only the first start is a cold one
+        uint64_t t0 = mach_absolute_time();
+        CHECK((*D)->StartIO(D, 2, 1) == noErr);
+        printf("  %s: DAC clock ready after %.1f ms\n", i ? "resume" : "start", (double)(mach_absolute_time() - t0) / ticks * 1000);
+        if (i == 4) break;
+        usleep(300000);
+        (*D)->StopIO(D, 2, 1);
+        usleep(700000);
+    }
+    const uint64_t missed0 = atomic_load(&g.slots[0].shm->s_missed_frames), cycles0 = atomic_load(&g.slots[0].shm->s_cycles);
 
     float *block = malloc(frames * 8);
     for (uint32_t i = 0; i < frames * 2; i++) block[i] = 0.5f;
@@ -96,7 +103,7 @@ int main(int argc, char **argv) {
         v += frames;
     }
     cpu = cpu_seconds() - cpu;
-    uint64_t missed = atomic_load(&g.slots[0].shm->s_missed_frames), cycles = atomic_load(&g.slots[0].shm->s_cycles);
+    uint64_t missed = atomic_load(&g.slots[0].shm->s_missed_frames) - missed0, cycles = atomic_load(&g.slots[0].shm->s_cycles) - cycles0;
     (*D)->StopIO(D, 2, 1);
     usleep(100000);
     printf("  measured rate %.3f Hz, %llu DAC cycles, %llu late frames, timeline restarts %llu, CPU %.2f%%\n", ticks / tpf,

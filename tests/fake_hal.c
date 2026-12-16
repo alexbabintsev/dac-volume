@@ -9,7 +9,7 @@
 #define STREAM 900
 
 fake_dac dacs[DACS];
-_Atomic bool hal_fail_list;
+_Atomic bool hal_fail_list, hal_sleep_allowed;
 _Atomic int hal_listeners;
 _Atomic int hal_virtual_queries;
 static AudioObjectID next_id = 100;
@@ -24,7 +24,7 @@ static struct {
 
 void hal_reset(void) {
     static const double rates[] = {768000, 705600, 384000, 352800, 192000, 176400, 96000, 88200, 48000, 44100};
-    hal_fail_list = false;
+    hal_fail_list = hal_sleep_allowed = false;
     hal_virtual_queries = 0;
     for (int i = 0; i < DACS; i++) {
         dacs[i] = (fake_dac){
@@ -106,6 +106,7 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
             GIVE(Float64, d->rate);
         case kAudioDevicePropertyBufferFrameSizeRange: GIVE(AudioValueRange, ((AudioValueRange){d->min_buffer, d->max_buffer}));
         case kAudioDevicePropertyBufferFrameSize: GIVE(UInt32, d->buffer);
+        case kAudioDevicePropertyDeviceIsRunning: GIVE(UInt32, d->started && !d->taken);
         case kAudioDevicePropertyLatency: GIVE(UInt32, d->latency);
         case kAudioDevicePropertySafetyOffset: GIVE(UInt32, d->safety);
     }
@@ -129,6 +130,11 @@ OSStatus AudioObjectIsPropertySettable(AudioObjectID id, const AudioObjectProper
 OSStatus AudioObjectSetPropertyData(AudioObjectID id, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q,
                                     UInt32 size, const void *data) {
     (void)qs, (void)q;
+    if (id == kAudioObjectSystemObject) {
+        CHECK(a->mSelector == kAudioHardwarePropertySleepingIsAllowed && size == 4);
+        hal_sleep_allowed = *(const UInt32 *)data == 1;
+        return noErr;
+    }
     fake_dac *d = by_id(id);
     CHECK(d);
     if (a->mSelector == kAudioDevicePropertyBufferFrameSize) {
@@ -206,7 +212,7 @@ OSStatus AudioDeviceStart(AudioObjectID id, AudioDeviceIOProcID proc) {
 OSStatus AudioDeviceStop(AudioObjectID id, AudioDeviceIOProcID proc) {
     fake_dac *d = by_id_or_first(id);
     CHECK(proc == d->proc && d->started);
-    d->stops++, d->started = false;
+    d->stops++, d->started = d->taken = false;
     return noErr;
 }
 

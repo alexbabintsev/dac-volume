@@ -76,15 +76,66 @@ static void runs_only_on_demand(void) {
     ON_QUEUE(dv_output_run(KEY, shm));
     CHECK(dac.starts == 1);
     float block[128];
-    hal_render(0, 0, 1, 1, 77, block, 64);
+    hal_render(0, 0, 1, 1, 77, block, 32);
     CHECK(atomic_load(&shm->s_cycles) == 1);
     ON_QUEUE(dv_output_run(KEY, shm2)); // moved to other memory
-    CHECK(dac.started && dac.starts == 2);
-    ON_QUEUE(dv_output_run(KEY, NULL));
-    CHECK(!dac.started && dac.stops == 2);
-    ON_QUEUE(dv_output_run(KEY, shm));
+    hal_render(0, 0, 1, 1, 77, block, 32);
+    CHECK(atomic_load(&shm->s_cycles) == 1 && atomic_load(&shm2->s_cycles) == 1);
+    CHECK(dac.started && dac.starts == 1);
     ON_QUEUE(dv_output_stop_all());
     CHECK(!dac.started && dac.created);
+    end();
+}
+
+// DACs click when their stream starts or stops, so it goes on with silence.
+static void pauses_without_a_click(void) {
+    begin(true);
+    CHECK(hal_sleep_allowed && dac.starts == 0); // an unused DAC is left alone
+    ON_QUEUE(dv_output_run(KEY, shm));
+    CHECK(dac.buffer == 32);
+    const uint64_t cycles = atomic_load(&shm->s_cycles);
+    float block[2048];
+    for (int i = 0; i < 3; i++) {
+        ON_QUEUE(dv_output_run(KEY, NULL));
+        CHECK(dac.started && dac.buffer == 1024); // few wake-ups while there is nothing to play
+        block[0] = block[2047] = 99;
+        hal_render(0, 0, 1, 1, 77, block, 1024);
+        CHECK(block[0] == 0 && block[2047] == 0);
+        hal_notify(dac.id, kAudioDevicePropertyLatency); // looking at the DAC again does not disturb it
+        CHECK(dac.buffer == 1024 && first.safety == 2 * 32 + 13 + 16);
+
+        ON_QUEUE(dv_output_run(KEY, shm));
+        CHECK(dac.buffer == 32);
+        hal_render(0, 0, 1, 1, 77, block, 1024); // a large block was still under way
+        CHECK(atomic_load(&shm->s_cycles) == cycles + (uint64_t)i);
+        hal_render(0, 0, 1, 1, 77, block, 32);
+        CHECK(atomic_load(&shm->s_cycles) == cycles + (uint64_t)i + 1);
+    }
+    CHECK(dac.starts == 1 && dac.stops == 0);
+
+    ON_QUEUE(dv_output_run(KEY, NULL));
+    ON_QUEUE(dv_output_set_rate(KEY, 96000)); // while idle
+    EVENTUALLY(first.rate == 96000);
+    CHECK(first.safety == 2 * 64 + 13 + 32 && dac.buffer == 2048 && dac.starts == 1);
+    ON_QUEUE(dv_output_run(KEY, shm));
+    CHECK(dac.buffer == 64 && dac.starts == 1);
+
+    ON_QUEUE(dv_output_run(KEY, NULL));
+    dac.min_buffer = 100; // the small buffer is refused for a moment
+    ON_QUEUE(dv_output_run(KEY, shm));
+    CHECK(dac.buffer == 100);
+    dac.min_buffer = 14;
+    EVENTUALLY(dac.buffer == 64);
+    end();
+}
+
+static void recovers_from_exclusive_access(void) {
+    begin(true);
+    ON_QUEUE(dv_output_run(KEY, shm));
+    ON_QUEUE(dv_output_run(KEY, NULL));
+    dac.taken = true; // Core Audio has stopped our stream without a word
+    ON_QUEUE(dv_output_run(KEY, shm));
+    CHECK(dac.started && !dac.taken && dac.starts == 2);
     end();
 }
 
@@ -93,7 +144,7 @@ static void changes_rate(void) {
     ON_QUEUE(dv_output_run(KEY, shm));
     ON_QUEUE(dv_output_set_rate(KEY, 192000));
     EVENTUALLY(first.rate == 192000);
-    CHECK(first.safety == 2 * 128 + 13 + 64 && dac.buffer == 128 && dac.started && dac.starts == 2);
+    CHECK(first.safety == 2 * 128 + 13 + 64 && dac.buffer == 128 && dac.started && dac.starts == 1);
     ON_QUEUE(dv_output_set_rate(KEY, 12345)); // unsupported
     CHECK(dac.rate == 192000);
     dac.fail_set_rate = true;
@@ -317,6 +368,8 @@ int main(void) {
     RUN(buffer_sizes);
     RUN(finds_a_dac);
     RUN(runs_only_on_demand);
+    RUN(pauses_without_a_click);
+    RUN(recovers_from_exclusive_access);
     RUN(changes_rate);
     RUN(unplug_and_replug);
     RUN(several_dacs);

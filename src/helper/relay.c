@@ -9,13 +9,14 @@
 
 void dv_relay_init(dv_relay *r) { *r = (dv_relay){.lock = OS_UNFAIR_LOCK_INIT}; }
 
-void dv_relay_begin(dv_relay *r, dv_shm *shm, double rate) {
+void dv_relay_begin(dv_relay *r, dv_shm *shm, double rate, uint32_t max_frames) {
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     const double ticks = 1e9 * tb.denom / tb.numer;
 
     os_unfair_lock_lock(&r->lock);
     r->shm = shm;
+    r->max_frames = max_frames;
     // Epochs only ever grow, also across helper restarts: the plug-in owns the memory.
     r->epoch = atomic_load_explicit(&shm->c_epoch, memory_order_relaxed);
     r->locked_on = false;
@@ -67,7 +68,7 @@ static void render_locked(dv_relay *r, const AudioTimeStamp *now, const AudioTim
 void dv_relay_render(dv_relay *r, const AudioTimeStamp *now, const AudioTimeStamp *when, float *out,
                       uint32_t frames) {
     if (os_unfair_lock_trylock(&r->lock)) {
-        const bool active = r->shm != NULL;
+        const bool active = r->shm != NULL && frames <= r->max_frames;
         if (active) render_locked(r, now, when, out, frames);
         os_unfair_lock_unlock(&r->lock);
         if (active) return;

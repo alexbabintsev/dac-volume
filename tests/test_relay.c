@@ -4,7 +4,7 @@
 
 static dv_shm *shm;
 static dv_relay r;
-static float in[512], out[512];
+static float in[512], out[514];
 
 static void render(double sample, uint64_t host, double scalar, double when, uint32_t frames) {
     AudioTimeStamp now = {.mSampleTime = sample, .mHostTime = host, .mRateScalar = scalar,
@@ -34,8 +34,11 @@ int main(void) {
 
     puts("  publishes a clock that starts at zero");
     shm->c_epoch = 41; // left by an earlier helper
-    dv_relay_begin(&r, shm, 48000);
+    dv_relay_begin(&r, shm, 48000, 256);
     const double tpf = r.nominal_tpf;
+    render(1e9 - 300, 1, 1, 1e9, 257); // too large a block: left over from the idle stream
+    for (int i = 0; i < 512; i++) CHECK(out[i] == 0);
+    CHECK(clk().epoch != 42 && atomic_load(&shm->s_cycles) == 0);
     render(1e9 + 0.25, 1000000, 1.00002, 1e9 + 77, 64);
     dv_clock c = clk();
     CHECK(c.epoch == 42 && c.host == 1000000 && c.frame == 0.25 && c.tpf == tpf * 1.00002);

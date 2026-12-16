@@ -14,7 +14,8 @@ void dv_output_init(dispatch_queue_t queue, void (*on_change)(const dv_list *lis
 // False until Core Audio has been read once. An empty list means "nothing is
 // connected", which hides the outputs, so it must never stand for "not known yet".
 bool dv_output_list(dv_list *out);
-void dv_output_run(const char *key, dv_shm *shm); // plays from shm; NULL stops and lets go of the old memory
+// Plays from shm. NULL: plays silence and lets go of the old memory.
+void dv_output_run(const char *key, dv_shm *shm);
 void dv_output_stop_all(void);
 void dv_output_set_rate(const char *key, double rate);
 void dv_output_shutdown(void);

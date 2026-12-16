@@ -10,6 +10,8 @@ a normal macOS volume slider and mute.
 - No window, no menu bar icon. Choose the output in the Sound menu as usual.
 - The output appears and disappears with the DAC.
 - About 2 ms of added latency, reported to macOS so that video stays in sync.
+- No clicks when you pause: many DACs click whenever their stream starts or
+  stops, so after the first sound the stream goes on with silence.
 - Runs on the DAC's own clock: no resampling. At 100% the samples are unchanged.
 - All sample rates of the DAC, up to 768 kHz.
 - A new DAC starts at half volume. Each DAC remembers its own setting, whatever
@@ -46,6 +48,9 @@ the plug-in is frame N played by the DAC. There is no queue that could drift.
 The plug-in must be ahead of the DAC by its safety offset. For the SU-1:
 
     2 x DAC buffer (32) + DAC safety offset (13) + margin (16) = 93 frames = 2.1 ms at 44.1 kHz
+
+While nothing plays, the DAC gets silence in larger blocks, about 40 wake-ups per
+second, and the Mac may still go to sleep.
 
 If the helper stops, the output stays and goes silent. It must not vanish:
 macOS could then fall back to the raw DAC at full level.

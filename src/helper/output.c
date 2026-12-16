@@ -10,6 +10,7 @@
 
 #define RETRY_NS (NSEC_PER_SEC / 2)
 #define MAX_HAL_DEVICES 128
+#define LARGE_BLOCKS 32 // times the normal size: 23 ms, some 40 wake-ups per second
 
 #define GLOBAL kAudioObjectPropertyScopeGlobal
 #define OUTPUT kAudioObjectPropertyScopeOutput
@@ -18,8 +19,11 @@ typedef struct {
     AudioObjectID id; // kAudioObjectUnknown = free
     AudioDeviceIOProcID proc;
     dv_device dev;
-    dv_shm *shm; // where to play from, NULL = not wanted
-    bool running;
+    UInt32 buffer;    // frames per block while playing, 0 = not negotiated yet
+    dv_shm *shm;      // where to play from, NULL = nothing to play
+    bool running;     // the DAC receives a stream, be it silence
+    bool large;       // large blocks are in use, to save power
+    bool attached;    // the relay plays from shm
     dv_relay relay;
 } output_t;
 
@@ -39,6 +43,7 @@ static struct {
 } o;
 
 static const AudioObjectPropertyAddress kDeviceList = {kAudioHardwarePropertyDevices, GLOBAL, 0};
+static const AudioObjectPropertyAddress kSleepingIsAllowed = {kAudioHardwarePropertySleepingIsAllowed, GLOBAL, 0};
 static const AudioObjectPropertyAddress kServiceRestarted = {kAudioHardwarePropertyServiceRestarted, GLOBAL, 0};
 static const AudioObjectPropertyAddress kWatched[] = {
     {kAudioDevicePropertyNominalSampleRate, GLOBAL, 0},
@@ -49,6 +54,7 @@ static const AudioObjectPropertyAddress kWatched[] = {
 #define EACH_OUTPUT(p) (output_t *p = o.outputs; p < o.outputs + DV_MAX_DEVICES; p++)
 
 static void reconcile(void);
+static void schedule_recheck(void);
 
 static uint32_t rate_scale(double rate) {
     uint32_t scale = 1;
@@ -127,9 +133,9 @@ static void read_rates(AudioObjectID id, dv_device *dev) {
     add_rate(dev, dev->rate);
 }
 
-// Asks for our buffer size and returns what the device settled on.
-static UInt32 negotiate_buffer(AudioObjectID id, double rate) {
-    UInt32 frames = dv_buffer_frames(rate);
+// Asks for a buffer size and returns what the device settled on, 0 on failure.
+// It applies to this process only and can be changed without a gap.
+static UInt32 negotiate_buffer(AudioObjectID id, UInt32 frames) {
     AudioValueRange range;
     if (get(id, kAudioDevicePropertyBufferFrameSizeRange, OUTPUT, sizeof range, &range)) {
         if (frames < range.mMinimum) frames = (UInt32)range.mMinimum;
@@ -141,7 +147,9 @@ static UInt32 negotiate_buffer(AudioObjectID id, double rate) {
 }
 
 // Fills in everything but the key. Fails unless the device plays plain stereo.
-static bool read_device(AudioObjectID id, dv_device *dev) {
+// `buffer` is negotiated when it is 0 or the rate has changed.
+static bool read_device(AudioObjectID id, dv_device *dev, UInt32 *buffer) {
+    const double old_rate = *buffer ? dev->rate : 0;
     AudioStreamID streams[2];
     AudioStreamBasicDescription f;
     if (get_list(id, kAudioDevicePropertyStreams, OUTPUT, sizeof *streams, 2, streams) != 1 ||
@@ -156,8 +164,8 @@ static bool read_device(AudioObjectID id, dv_device *dev) {
     dev->rate_count = 0;
     read_rates(id, dev);
 
-    const UInt32 buffer = negotiate_buffer(id, dev->rate);
-    if (!buffer) return false;
+    if (dev->rate != old_rate) *buffer = negotiate_buffer(id, dv_buffer_frames(dev->rate));
+    if (!*buffer) return false;
     UInt32 latency = 0, stream_latency = 0, safety = 0;
     get(id, kAudioDevicePropertyLatency, OUTPUT, sizeof latency, &latency);
     get(id, kAudioDevicePropertySafetyOffset, OUTPUT, sizeof safety, &safety);
@@ -165,7 +173,7 @@ static bool read_device(AudioObjectID id, dv_device *dev) {
     dev->latency = latency + stream_latency;
     // The DAC fetches a block one buffer plus its own safety offset ahead. A frame
     // at the end of that block is fetched yet another buffer before it is due.
-    dev->safety = 2 * buffer + safety + dv_margin_frames(dev->rate);
+    dev->safety = 2 * *buffer + safety + dv_margin_frames(dev->rate);
     return true;
 }
 
@@ -180,22 +188,45 @@ static OSStatus io_proc(AudioObjectID device, const AudioTimeStamp *now, const A
     return noErr;
 }
 
+static void detach(output_t *p) {
+    if (p->attached) dv_relay_end(&p->relay); // from here on it renders silence
+    p->attached = false;
+}
+
 static void stop(output_t *p) {
-    if (!p->running) return;
-    AudioDeviceStop(p->id, p->proc);
-    dv_relay_end(&p->relay);
+    detach(p);
+    if (p->running) AudioDeviceStop(p->id, p->proc);
     p->running = false;
 }
 
-static void start(output_t *p) {
-    dv_relay_begin(&p->relay, p->shm, p->dev.rate);
+static void use_blocks(output_t *p, bool large) {
+    if (p->large == large) return;
+    const UInt32 got = negotiate_buffer(p->id, large ? LARGE_BLOCKS * p->buffer : p->buffer);
+    p->large = large || got != p->buffer;
+    if (p->large != large) schedule_recheck(); // the relay stays silent until it works
+}
+
+static void play(output_t *p) {
+    UInt32 really = 0; // another app may have taken the DAC away for a while
+    if (p->running && get(p->id, kAudioDevicePropertyDeviceIsRunning, GLOBAL, sizeof really, &really) && !really)
+        stop(p);
+    use_blocks(p, false);
+    if (!p->attached) dv_relay_begin(&p->relay, p->shm, p->dev.rate, p->buffer);
+    p->attached = true;
+    if (p->running) return;
     OSStatus err = AudioDeviceStart(p->id, p->proc);
-    if (err) {
-        os_log_error(OS_LOG_DEFAULT, "dac-volume: cannot start the DAC: %d", (int)err);
-        dv_relay_end(&p->relay);
-        return;
-    }
-    p->running = true;
+    p->running = !err;
+    if (!err) return;
+    os_log_error(OS_LOG_DEFAULT, "dac-volume: cannot start the DAC: %d", (int)err);
+    detach(p);
+    schedule_recheck(); // e.g. another app holds the DAC exclusively
+}
+
+// Many DACs click when their stream starts or stops. So once there has been
+// something to play, the stream goes on with silence until the DAC is unplugged.
+static void idle(output_t *p) {
+    detach(p);
+    if (p->running) use_blocks(p, true);
 }
 
 // -------------------------------------------------------------------- discovery
@@ -233,13 +264,16 @@ static void close_device(output_t *p) {
 
 static void open_device(AudioObjectID id) {
     dv_device dev;
+    UInt32 buffer = 0;
     char model[DV_TEXT];
     output_t *p = find_output(kAudioObjectUnknown);
-    if (!p || has_volume(id) || !read_device(id, &dev)) return;
+    if (!p || has_volume(id) || !read_device(id, &dev, &buffer)) return;
     if (!get_text(id, kAudioDevicePropertyModelUID, model) && !get_text(id, kAudioDevicePropertyDeviceUID, model)) return;
     if (AudioDeviceCreateIOProcID(id, io_proc, &p->relay, &p->proc)) return;
     name_device(&dev, model);
     p->dev = dev;
+    p->buffer = buffer;
+    p->large = false;
     p->id = id;
     for (size_t i = 0; i < WATCHED; i++) AudioObjectAddPropertyListenerBlock(id, &kWatched[i], o.queue, o.on_property);
 }
@@ -296,19 +330,21 @@ static void schedule_recheck(void) {
     });
 }
 
-// Re-reads one open device and starts or stops it as needed.
+// Re-reads one open device and plays or idles as needed.
 static void update(output_t *p) {
     dv_device dev = p->dev;
-    if (!read_device(p->id, &dev)) {
+    if (!read_device(p->id, &dev, &p->buffer)) {
         schedule_recheck(); // half-configured: keep what we had and look again shortly
     } else {
         strlcpy(dev.name, p->dev.name, DV_TEXT); // may carry a number
-        if (dev.rate != p->dev.rate) stop(p);    // the relay must restart at the new rate
+        if (dev.rate != p->dev.rate) {
+            detach(p); // the relay must begin anew at the new rate
+            p->large = false;
+        }
         p->dev = dev;
     }
-    if (p->running && !p->shm) stop(p);
-    if (!p->running && p->shm) start(p);
-    if (!p->running && p->shm) schedule_recheck(); // e.g. another app holds the DAC exclusively
+    if (p->shm) play(p);
+    else idle(p);
 }
 
 // Brings everything in line with the current state of the hardware and of the
@@ -360,6 +396,10 @@ void dv_output_init(dispatch_queue_t queue, void (*on_change)(const dv_list *), 
     });
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDeviceList, queue, o.on_devices);
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kServiceRestarted, queue, o.on_reset);
+    // A silent stream must not keep the Mac awake. While there is something to
+    // play, the app's own stream to the virtual device does.
+    const UInt32 yes = 1;
+    AudioObjectSetPropertyData(kAudioObjectSystemObject, &kSleepingIsAllowed, 0, NULL, sizeof yes, &yes);
     reconcile();
     schedule_recheck();
 }
@@ -372,7 +412,7 @@ bool dv_output_list(dv_list *out) {
 void dv_output_run(const char *key, dv_shm *shm) {
     output_t *p = find_key(key);
     if (!p) return;
-    if (p->shm != shm) stop(p);
+    if (p->shm != shm) detach(p); // after this the old memory is unused
     p->shm = shm;
     reconcile();
 }

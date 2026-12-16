@@ -7,6 +7,7 @@
 #include "fake_hal.h"
 #include "fake_host.h"
 #include "link.h"
+#include "output.h"
 #include "server.h"
 #include "dv_volume.h"
 #include "test.h"
@@ -59,6 +60,14 @@ static void *start_io(void *arg) {
     return NULL;
 }
 
+// The helper is ready to play: the DAC runs, with small blocks.
+static void wait_until_playing(const fake_dac *d) {
+    EVENTUALLY(d->started && d->buffer == dv_buffer_frames(d->rate));
+    dispatch_sync(helper_queue, ^{});
+}
+// Silence goes on with large blocks.
+static void wait_until_idle(const fake_dac *d) { EVENTUALLY(d->started && d->buffer > dv_buffer_frames(d->rate)); }
+
 static void render_at(double x, uint32_t frames, double jitter, float *out) {
     double now = x - frames - dac.safety + jitter;
     sim_now = time_of(now);
@@ -69,17 +78,16 @@ static void render_at(double x, uint32_t frames, double jitter, float *out) {
 // last moment the safety offset allows. Returns the number of wrong frames.
 static uint32_t play(uint32_t host_frames, double seconds, double late) {
     const double rate = host_f64(dev, kAudioDevicePropertyNominalSampleRate);
-    const uint32_t safety = host_u32(dev, kAudioDevicePropertySafetyOffset, OUT), dac_frames = dac.buffer;
+    const uint32_t safety = host_u32(dev, kAudioDevicePropertySafetyOffset, OUT), dac_frames = dv_buffer_frames(rate);
     sim.scalar = 1.00004; // a crystal that is 40 ppm off
     sim.tpf = nominal_tpf(rate) * sim.scalar;
     sim.t0 = sim_now;
     sim.s0 = 7e6 + 0.375;
     static float out[2048], block[8192];
 
-    int starts = dac.starts;
     pthread_t t;
     pthread_create(&t, NULL, start_io, NULL);
-    EVENTUALLY(dac.starts > starts);
+    wait_until_playing(&dac);
     double x = floor(sim.s0) + dac_frames + dac.safety + 1; // first DAC block
     const double base = floor(x - dac_frames - dac.safety);
     render_at(x, dac_frames, 0, out);
@@ -114,9 +122,8 @@ static uint32_t play(uint32_t host_frames, double seconds, double late) {
             x += dac_frames;
         }
     }
-    int stops = dac.stops;
     CHECK((*D)->StopIO(D, dev, 1) == noErr);
-    EVENTUALLY(dac.stops > stops);
+    wait_until_idle(&dac);
     return wrong;
 }
 
@@ -155,30 +162,30 @@ static void margin_is_real(void) {
 static void volume_reaches_the_dac(void) {
     set_volume(0);
     CHECK(play(512, 0.5, 0) > 0);
-    float out[128];
-    for (int i = 0; i < 128; i++) out[i] = 1;
-    int starts = dac.starts;
+    float out[64];
+    for (int i = 0; i < 64; i++) out[i] = 1;
     pthread_t t;
     pthread_create(&t, NULL, start_io, NULL);
-    EVENTUALLY(dac.starts > starts);
+    wait_until_playing(&dac);
     sim.s0 = 100, sim.t0 = sim_now;
-    render_at(400, 64, 0, out);
+    render_at(400, 32, 0, out);
     pthread_join(t, NULL);
     Float64 s;
     UInt64 h, seed;
     (*D)->GetZeroTimeStamp(D, dev, 1, &s, &h, &seed);
-    const double base = floor(400.0 - 64 - dac.safety);
+    const double base = floor(400.0 - 32 - dac.safety);
     float ones[8192];
     for (int i = 0; i < 8192; i++) ones[i] = 1;
-    AudioServerPlugInIOCycleInfo c = {.mOutputTime.mSampleTime = 464 - base};
+    AudioServerPlugInIOCycleInfo c = {.mOutputTime.mSampleTime = 432 - base};
     (*D)->DoIOOperation(D, dev, dev + 1, 1, WRITE, 4096, &c, ones, NULL);
-    render_at(464, 64, 0, out);
-    for (int i = 0; i < 128; i++) CHECK(out[i] == 0);
+    render_at(432, 32, 0, out);
+    for (int i = 0; i < 64; i++) CHECK(out[i] == 0);
     set_volume(0.5f);
-    for (int k = 2; k < 12; k++) render_at(400 + 64 * k, 64, 0, out);
-    for (int i = 0; i < 128; i++) CHECK(out[i] == dv_scalar_to_gain(0.5f)); // 10 ms later it is there
+    for (int k = 2; k < 24; k++) render_at(400 + 32 * k, 32, 0, out);
+    for (int i = 0; i < 64; i++) CHECK(out[i] == dv_scalar_to_gain(0.5f)); // 10 ms later it is there
     CHECK((*D)->StopIO(D, dev, 1) == noErr);
-    EVENTUALLY(!dac.started);
+    wait_until_idle(&dac);
+    CHECK(dac.starts == 1 && dac.stops == 0); // all this time, at ten rates, the stream never broke off
 }
 
 static void rate_changed_elsewhere(void) { // e.g. in Audio MIDI Setup
@@ -213,14 +220,14 @@ static void two_dacs_at_once(void) {
     hal_plug(1);
     EVENTUALLY(host_device_count() == 2);
     AudioObjectID id = host_find("Topping E30 \u2013 Volume");
-    float out[128], ones[2048];
+    float out[64], ones[2048];
     for (int i = 0; i < 2048; i++) ones[i] = 1;
     pthread_t t;
     pthread_create(&t, NULL, start_other, &id);
-    EVENTUALLY(other->started);
+    wait_until_playing(other);
     const double tpf = nominal_tpf(44100);
     const uint64_t t0 = sim_now;
-    hal_render(1, 1000, sim_now, 1, 1077, out, 64);
+    hal_render(1, 1000, sim_now, 1, 1077, out, 32);
     pthread_join(t, NULL);
 
     CHECK(play(512, 0.5, 0) == 0 && other->started); // the first one is bit-perfect next to it
@@ -232,16 +239,16 @@ static void two_dacs_at_once(void) {
     CHECK((*D)->GetZeroTimeStamp(D, id, 1, &s, &h, &seed) == noErr);
     AudioServerPlugInIOCycleInfo c = {.mOutputTime.mSampleTime = (double)frame};
     CHECK((*D)->DoIOOperation(D, id, id + 1, 1, WRITE, 1024, &c, ones, NULL) == noErr);
-    for (uint64_t f = frame; f < frame + 640; f += 64) { // longer than the fade-in
+    for (uint64_t f = frame; f < frame + 640; f += 32) { // longer than the fade-in
         sim_now = t0 + (uint64_t)((double)f * tpf);
-        hal_render(1, 1000 + (double)f, sim_now, 1, 1077 + (double)f, out, 64);
+        hal_render(1, 1000 + (double)f, sim_now, 1, 1077 + (double)f, out, 32);
     }
     const float gain = dv_scalar_to_gain(DV_DEFAULT_SCALAR); // its own volume, not that of the first
-    for (int i = 0; i < 128; i++) CHECK(out[i] == gain);
+    for (int i = 0; i < 64; i++) CHECK(out[i] == gain);
     CHECK((*D)->GetZeroTimeStamp(D, id, 1, &s, &h, &seed2) == noErr && seed2 == seed); // undisturbed
 
     CHECK((*D)->StopIO(D, id, 1) == noErr);
-    EVENTUALLY(!other->started);
+    wait_until_idle(other);
     hal_unplug(1);
     EVENTUALLY(host_device_count() == 1);
 }
@@ -317,7 +324,7 @@ static void bad_clients_change_nothing(void) {
     raw_send_slot(c, DV_OP_RATE, NULL, "unknown", 0);
     raw_send(c, 99, NULL);
     settle(c);
-    CHECK(!dac.started && dac.rate == 44100);
+    CHECK(!dac.started && dac.rate == 44100); // the new client has not played anything yet
     raw_send_slot(c, DV_OP_RUN, NULL, KEY, DV_MAX_DEVICES - 1);
     EVENTUALLY(dac.started);
     xpc_connection_cancel(c);
